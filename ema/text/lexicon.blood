@@ -1,0 +1,200 @@
+/// The words the reader knows: abbreviations, foreign names, units, currencies, letters and symbols.
+///
+/// The entries and their readings are those of normalizer-tr.
+namespace ema
+
+/// How an approved abbreviation is said.
+fn abbreviation(key: str) -> Option<str> {
+    .Some(match key {
+        // titles
+        "Dr." | "dr." | "DR." => "doktor", "Prof." | "prof." | "PROF." => "profesör",
+        "Doç." | "doç." | "DOÇ." => "doçent", "vb." => "ve benzeri",
+        // civic
+        "AB" => "a be", "ABD" => "a be de", "TC" => "te ce", "BM" => "be me", "NATO" => "nato",
+        "AİHM" => "a i he me", "TBMM" => "te be me me", "PTT" => "pe te te",
+        "AYM" => "a ye me", "BTK" => "be te ke", "DSİ" => "de se i", "DSÖ" => "de se ö", "EGM" => "e ge me",
+        "İBB" => "i be be", "İETT" => "i e te te", "KVKK" => "ke ve ke ke", "MHRS" => "me he re se",
+        "MSB" => "me se be", "TCDD" => "te ce de de", "TCK" => "te ce ke", "TDK" => "te de ke",
+        "THY" => "te he ye", "TSE" => "te se e", "TSK" => "te se ke", "YSK" => "ye se ke", "CHP" => "ce he pe",
+        "AKP" => "a ke pe", "BBP" => "be be pe", "DSP" => "de se pe", "HDP" => "he de pe", "MHP" => "me he pe",
+        // education
+        "YKS" => "ye ke se", "KPSS" => "ke pe se se", "LGS" => "le ge se", "ÖSYM" => "ö se ye me",
+        "YDS" => "ye de se", "İTÜ" => "i te ü", "KTÜ" => "ke te ü", "YTÜ" => "ye te ü",
+        // finance
+        "IBAN" => "iban", "KDV" => "katma değer vergisi", "SGK" => "se ge ka",
+        "SSK" => "se se ke", "BDDK" => "be de de ke", "BSMV" => "be se me ve", "EFT" => "e fe te",
+        "ÖTV" => "ö te ve", "SPK" => "se pe ke", "TCMB" => "te ce me be", "TMSF" => "te me se fe",
+        // technology
+        "CPU" => "ce pe u", "GPU" => "ge pe u", "API" => "a pe i", "IP" => "i pe", "HDMI" => "he de me i",
+        "USB" => "u se be", "PDF" => "pe de fe", "URL" => "u re le",
+        "HTTP" => "he te te pe", "HTTPS" => "he te te pe se", "HTML" => "he te me le", "XML" => "iks me le",
+        "CSS" => "ce se se", "SMS" => "se me se", "GPS" => "ge pe se", "GSM" => "ge se me", "DVD" => "de ve de",
+        "LCD" => "le ce de", "TV" => "te ve", "TRT" => "te re te",
+        _ => { return .None },
+    })
+}
+
+/// How an approved foreign name is said. Every accepted spelling is listed; other casings stay prose.
+fn foreign_name(key: str) -> Option<str> {
+    .Some(match key {
+        // ai
+        "Claude" | "CLAUDE" => "klod", "Codex" | "CODEX" => "kodeks",
+        "ChatGPT" | "CHATGPT" | "chatgpt" => "çet ci pi ti", "OpenAI" | "OPENAI" => "opın ey ay",
+        "Gemini" => "ceminay", "Anthropic" => "entropik", "Hugging Face" => "haging feys",
+        "EMA Lightning" | "ema lightning" | "ema-lightning" => "ema laytning",
+        // developer
+        "GitHub" | "Github" | "GITHUB" => "git hab", "Copilot" => "ko paylıt", "Docker" => "dokır",
+        "Kubernetes" => "kubırnetiz", "Python" => "paytın", "JavaScript" => "cava skript",
+        "TypeScript" => "tayp skript", "Rust" => "rast", "React" => "ri ekt",
+        "GitHub Copilot" => "git hab ko paylıt", "Visual Studio Code" => "vijuıl stüdyo kod",
+        "VS Code" => "vi es kod",
+        // consumer
+        "Google" => "gugıl", "YouTube" | "Youtube" => "yu tub", "Microsoft" => "maykrosoft",
+        "Windows" => "vindovz", "Apple" => "epıl", "iPhone" => "ayfon", "Samsung" => "semsang",
+        "WhatsApp" | "Whatsapp" => "vatsap", "Instagram" => "instagram", "LinkedIn" | "Linkedin" => "linkt in",
+        "Spotify" => "spotıfay", "Amazon" => "emızon", "Netflix" => "netfliks", "Slack" => "slek",
+        "Zoom" => "zum",
+        _ => { return .None },
+    })
+}
+
+/// Nouns that make the number in front of them an ordinal: `3. kat`, `2. kez`.
+fn takes_ordinal(word: str) -> bool {
+    match word {
+        "kat" | "katı" | "kata" | "katta" | "kattan" | "katında" | "katından" | "katındaki" | "kattaki"
+            | "taksit" | "taksiti" | "taksitte" | "taksitten" | "taksitler" | "kez" | "kezde" | "kezden"
+            | "sıra" | "sırası" | "sırada" | "sıradan" | "sıraya" | "sırayı" | "sıradaki" | "seans" | "seansı"
+            | "seansta" | "seanstan" | "seansa" | "seansın" | "ders" | "dersi" | "derste" | "dersten" | "derse"
+            | "dersin" | "dersteki" | "madde" | "maddesi" | "maddede" | "maddeden" | "maddeye" | "maddenin"
+            | "maddeyi" | "maddedeki" | "sınıf" | "sınıfı" | "sınıfta" | "sınıftan" | "sınıfa" | "sınıfın"
+            | "sınıftaki" | "sayfa" | "sayfası" | "sayfada" | "sayfadan" | "sayfaya" | "sayfanın" | "sayfayı"
+            | "sayfadaki" | "bölüm" | "bölümü" | "bölümde" | "bölümden" | "bölüme" | "bölümün" | "bölümdeki"
+            | "kademe" | "kademesi" | "kademede" | "kademeden" | "kademeye" | "kademenin" | "kademeyi"
+            | "kademedeki" => true,
+        _ => false,
+    }
+}
+
+/// Words that make a nearby number a code, read digit by digit.
+fn names_code(word: str) -> bool {
+    match word {
+        "numara" | "numaram" | "numaramız" | "numaran" | "numaranız" | "numarası" | "numarasını" | "numaraya"
+            | "numarayla" | "no" | "nolu" | "no'lu" | "kod" | "kodu" | "kodum" | "kodumuz" | "kodun" | "kodunuz"
+            | "kodunu" | "koda" | "kimlik" | "kimliği" | "kimliğin" | "kimliğiniz" | "tc" | "iban" | "ıban"
+            | "referans" | "referansı" | "seri" | "şifre" | "şifrem" | "şifremiz" | "şifren" | "şifreniz"
+            | "şifresi" | "pin" | "pın" | "barkod" | "sicil" | "dosya" | "plaka" => true,
+        _ => false,
+    }
+}
+
+/// Words that make a nearby number an amount, even next to a word for a code.
+fn names_amount(word: str) -> bool {
+    match word {
+        "sayı" | "sayısı" | "sayınız" | "adet" | "adedi" | "tutar" | "tutarı" | "borç" | "borcu" | "borcunuz"
+            | "limit" | "limiti" | "miktar" | "miktarı" | "bedel" | "bedeli" | "bedeliniz" | "ücret" | "ücreti"
+            | "ücretiniz" | "fiyat" | "fiyatı" | "bakiye" | "bakiyesi" | "toplam" | "toplamı" | "değer"
+            | "değeri" | "prim" | "primi" | "faiz" | "oran" | "oranı" | "taksit" | "taksiti" => true,
+        _ => false,
+    }
+}
+
+/// How a unit of measure is said after a number.
+fn unit(key: str) -> Option<str> {
+    .Some(match key {
+        "kg" => "kilogram", "g" | "gr" => "gram", "mg" => "miligram", "µg" | "μg" => "mikrogram",
+        "km" => "kilometre", "m" => "metre", "cm" => "santimetre", "mm" => "milimetre",
+        "L" | "lt" => "litre", "mL" | "ml" => "mililitre",
+        "dk" => "dakika", "sn" => "saniye", "ms" => "milisaniye", "sa" => "saat",
+        "m²" => "metrekare", "cm²" => "santimetrekare", "km²" => "kilometrekare", "m³" => "metreküp",
+        "°C" => "derece Santigrat", "°F" => "derece Fahrenhayt", "°" => "derece",
+        "V" => "volt", "kW" => "kilovat", "kWh" => "kilovat saat", "GB" => "gigabayt",
+        "km/sa" | "km/h" => "kilometre saat", "m/s" => "metre saniye",
+        _ => { return .None },
+    })
+}
+
+/// Whether `key` is a unit in some casing, accepted or not.
+fn unit_like(key: str) -> bool {
+    match std.text.ascii_lower_str(key) {
+        "kg" | "g" | "gr" | "mg" | "µg" | "μg" | "km" | "m" | "cm" | "mm" | "l" | "lt" | "ml" | "dk" | "sn" | "ms" | "sa"
+            | "m²" | "cm²" | "km²" | "m³" | "°c" | "°f" | "°" | "v" | "kw" | "kwh" | "gb" => true,
+        _ => false,
+    }
+}
+
+/// Units and currencies that are recognized but have no approved reading.
+fn unread_unit(key: str) -> bool {
+    match key {
+        "JPY" | "CHF" | "CAD" | "AUD" | "RUB" | "¥" | "Hz" | "kHz" | "MHz" | "GHz" | "mph" | "MB" | "A" | "W" => true,
+        _ => false,
+    }
+}
+
+/// A currency: the word after the amount, the word its label is heard as, and the word for a hundredth.
+struct Currency { major: str, heard: str, minor: str }
+
+fn currency(key: str) -> Option<Currency> {
+    let (major, heard, minor) = match key {
+        "TL" => ("Türk lirası", "le", "kuruş"),
+        "TRY" => ("Türk lirası", "ye", "kuruş"),
+        "₺" => ("Türk lirası", "lira", "kuruş"),
+        "USD" => ("dolar", "de", "sent"),
+        "$" => ("dolar", "dolar", "sent"),
+        "EUR" => ("avro", "re", "sent"),
+        "€" => ("avro", "avro", "sent"),
+        "GBP" => ("sterlin", "pe", "peni"),
+        "£" => ("sterlin", "sterlin", "peni"),
+        _ => { return .None },
+    }
+    .Some(Currency { major, heard, minor })
+}
+
+/// The month of number `m`.
+fn month(m: u64) -> Option<str> {
+    .Some(match m {
+        1 => "Ocak", 2 => "Şubat", 3 => "Mart", 4 => "Nisan", 5 => "Mayıs", 6 => "Haziran", 7 => "Temmuz",
+        8 => "Ağustos", 9 => "Eylül", 10 => "Ekim", 11 => "Kasım", 12 => "Aralık",
+        _ => { return .None },
+    })
+}
+
+/// The name of a letter.
+fn letter_name(c: std.text.Char) -> Option<str> {
+    .Some(match c {
+        'a' | 'A' => "a", 'b' | 'B' => "be", 'c' | 'C' => "ce", 'ç' | 'Ç' => "çe", 'd' | 'D' => "de", 'e' | 'E' => "e",
+        'f' | 'F' => "fe", 'g' | 'G' => "ge", 'ğ' | 'Ğ' => "yumuşak ge", 'h' | 'H' => "he", 'ı' | 'I' => "ı", 'i' | 'İ' => "i",
+        'j' | 'J' => "je", 'k' | 'K' => "ke", 'l' | 'L' => "le", 'm' | 'M' => "me", 'n' | 'N' => "ne", 'o' | 'O' => "o",
+        'ö' | 'Ö' => "ö", 'p' | 'P' => "pe", 'q' | 'Q' => "kü", 'r' | 'R' => "re", 's' | 'S' => "se", 'ş' | 'Ş' => "şe",
+        't' | 'T' => "te", 'u' | 'U' => "u", 'ü' | 'Ü' => "ü", 'v' | 'V' => "ve", 'w' | 'W' => "çift ve", 'x' | 'X' => "iks",
+        'y' | 'Y' => "ye", 'z' | 'Z' => "ze",
+        _ => { return .None },
+    })
+}
+
+/// The name of a symbol.
+fn symbol_name(c: std.text.Char) -> Option<str> {
+    .Some(match c {
+        '.' => "nokta", ',' => "virgül", ':' => "iki nokta", ';' => "noktalı virgül", '/' => "eğik çizgi", '\\' => "ters eğik çizgi",
+        '-' | '–' | '—' => "tire", '+' => "artı", '−' => "eksi", '=' => "eşittir", '×' => "çarpı işareti", '*' => "yıldız",
+        '÷' => "bölme işareti", '%' => "yüzde", '&' => "ve", '@' => "et", '#' => "kare", '<' => "küçüktür işareti",
+        '>' => "büyüktür işareti", '_' => "alt çizgi", '(' => "aç parantez", ')' => "kapat parantez",
+        '[' => "aç köşeli parantez", ']' => "kapat köşeli parantez", '{' => "aç süslü parantez", '}' => "kapat süslü parantez",
+        '\'' | '’' => "kesme", '"' | '“' | '”' => "tırnak", '!' => "ünlem", '?' => "soru işareti", '|' | '¦' => "dikey çizgi",
+        '`' => "ters kesme", '~' => "tilde", '^' => "şapka işareti", '…' => "üç nokta", '°' => "derece işareti",
+        '₺' => "Türk lirası işareti", '$' => "dolar işareti", '€' => "avro işareti", '£' => "sterlin işareti", '¥' => "yen işareti",
+        '©' => "telif işareti", '®' => "tescilli marka işareti", '™' => "marka işareti", '•' | '·' | '◦' | '▪' => "nokta işareti",
+        '→' | '⇒' => "sağ ok", '←' => "sol ok", '↑' => "yukarı ok", '↓' => "aşağı ok", '✓' | '✔' => "onay işareti",
+        '★' | '☆' | '⭐' => "yıldız", '≈' => "yaklaşık işareti", '≠' => "eşit değil işareti", '≤' => "küçük eşit işareti",
+        '≥' => "büyük eşit işareti", '±' => "artı eksi işareti", '∞' => "sonsuzluk işareti", '‰' => "binde işareti",
+        '√' => "karekök işareti", 'π' => "pi", '🙂' => "gülümseyen yüz",
+        _ => { return .None },
+    })
+}
+
+/// Punctuation that shapes a sentence and is kept rather than named.
+fn is_prose_mark(c: std.text.Char) -> bool {
+    match c {
+        '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '’' | '‘' | '“' | '”' | '…' | '-' | '–' | '—' => true,
+        _ => false,
+    }
+}
