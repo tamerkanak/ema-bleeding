@@ -1,0 +1,19 @@
+namespace ema
+
+/// The CRC-32 of the numbers' little-endian bytes.
+fn checksum(xs: [f32]) -> u32 {
+    let raw = std.bytes.Bytes.new()
+    for x in xs { raw.push_u32_le(std.f32.to_bits(x)) }
+    std.hash.crc32(raw.view_of())
+}
+
+test "noise is torch.randn bit for bit" {
+    // Recorded from PyTorch 2.11: torch.randn(1296, generator=torch.Generator().manual_seed(seed)).
+    let a = noise(0, 1296)
+    assert [std.f32.to_bits(x) for x in a.slice(0, 4)] == [0xbf901b85, 0xbf93808a, 0xbe804bd6, 0xbede255d]
+    assert checksum(a) == 0x879d4855
+    // Only the low 32 bits of a seed count.
+    let b = noise(123456789012, 1296)
+    assert [std.f32.to_bits(x) for x in b.slice(0, 4)] == [0xbeb4eb96, 0xbe86e900, 0xbfafca53, 0xc057153a]
+    assert checksum(b) == 0x2f0d9ee1
+}

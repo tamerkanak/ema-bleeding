@@ -1,0 +1,57 @@
+/// The starting noise of the four steps: the numbers PyTorch draws on a CPU for the same seed, bit for
+/// bit, so a seed names the same reading of a sentence here and in the official package.
+namespace ema
+
+/// The Mersenne Twister, seeded the way PyTorch seeds it: with the low 32 bits.
+struct Twister { state: Vec<u32>, next: u64 }
+
+@overflow(wrap)
+fn Twister.new(seed: u64) -> Twister {
+    let state: Vec<u32> = Vec.filled(624, 0)
+    state[0] = seed.to_u32()
+    for i in 1..624 {
+        let last = state[i - 1]
+        state[i] = 1812433253u32 * (last ^ (last >> 30)) + i.to_u32()
+    }
+    Twister { state, next: 624 }
+}
+
+@overflow(wrap)
+fn Twister.draw(mut t: Twister) -> u32 {
+    if t.next == 624 {
+        for i in 0..624 {
+            let y = (t.state[i] & 0x80000000) | (t.state[(i + 1) % 624] & 0x7fffffff)
+            let odd: u32 = if y & 1 == 1 { 0x9908b0df } else { 0 }
+            t.state[i] = t.state[(i + 397) % 624] ^ (y >> 1) ^ odd
+        }
+        t.next = 0
+    }
+    let y = t.state[t.next]
+    t.next += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680)
+    y = y ^ ((y << 15) & 0xefc60000)
+    y ^ (y >> 18)
+}
+
+/// `n` standard normal numbers, what `torch.randn(n)` returns for `seed`. `n` is a multiple of 16.
+pub fn noise(seed: u64, n: u64) -> Vec<f32> requires n % 16 == 0 {
+    let t = Twister.new(seed)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push((t.draw() & 0xffffff).to_f32() * 0.000000059604644775390625) }
+    let at: u64 = 0
+    while at < n {
+        normal16(mut out.items.slice_mut(at, at + 16))
+        at += 16
+    }
+    out
+}
+
+/// Box and Muller's transform on sixteen uniform numbers: eight radii, then eight angles.
+priv fn normal16(mut u: [f32]) requires u.len() == 16 {
+    let near = std.simd.f32x8.splat(1.0) - std.simd.f32x8.load_slice(u, 0)
+    let radius = std.simd.f32x8.sqrt(std.simd.f32x8.splat(-2.0) * log8(near))
+    let (sin, cos) = sin_cos8(std.simd.f32x8.splat(6.283185307179586) * std.simd.f32x8.load_slice(u, 8))
+    std.simd.f32x8.store_slice(radius * cos, mut u, 0)
+    std.simd.f32x8.store_slice(radius * sin, mut u, 8)
+}
