@@ -1,0 +1,131 @@
+/// Reads Turkish text aloud.
+///
+///     let voice = ema.Voice.open("ema-lightning.safetensors")?
+///     let samples = voice.say("Merhaba, nasılsınız?", ema.Settings {})?
+namespace ema
+
+/// Everything the model needs to speak. It never changes, so threads can share one.
+pub struct Voice { text: TextEncoder, duration: Duration, aligner: Aligner, sampler: Sampler, decoder: Decoder }
+
+/// How to speak.
+@derive(Copy) pub struct Settings {
+    /// The pace: 2 is twice as fast as the voice usually speaks. From 0.25 to 4.
+    pub speed: f64 = 1.0,
+    /// Chooses among many ways to say the same text. The same seed on the same number of threads always
+    /// gives the same samples; another number of threads changes them by rounding only.
+    pub seed: u64 = 0,
+    /// How many threads work at the same time. 0 takes half of the processors, which is as many as there
+    /// are cores on most computers.
+    pub threads: u64 = 0,
+}
+
+/// A setting outside its range.
+@derive(Show) pub struct BadSettings { pub why: str }
+
+/// A text that is being spoken. [[Speech.next]] gives the audio part by part.
+pub struct Speech {
+    speed: f64, seed: u64, threads: u64,
+    pieces: Vec<Piece>,
+    /// The piece being decoded, its latents, and how many of its frames are done.
+    piece: u64, latents: Vec<f32>, at: u64,
+    begun: bool,
+    shares: Vec<Share>,
+}
+
+/// The run of frames that one thread decodes.
+struct Share { state: DecoderState, from: u64, out: Vec<f32> }
+
+/// How many frames the first part of a speech has, and every other. The first is short, so that it comes
+/// soon.
+priv const FIRST: u64 = 25
+priv const REST: u64 = 100
+
+/// The fewest frames worth a thread of their own.
+priv const LEAST: u64 = 6
+
+/// Loads the voice from a weight file made by `tools/convert.py`.
+pub fn Voice.open(path: str) -> Voice needs { std.sys.Fs } fails { std.sys.IoError, BadWeights } {
+    let w = Weights.open(path)?
+    defer Weights.close(move w)
+    if w.note("format")? != "ema-bleeding/1" { fail BadWeights { why: "$path has a format this version does not know" } }
+    let known: Vec<str> = std.json.decode<Vec<str>>(w.note("vocab")?) catch { _ => { fail BadWeights { why: "$path has no list of characters" } } }
+    if known != vocabulary() { fail BadWeights { why: "$path reads other characters than this version writes" } }
+    let times: Vec<f32> = std.json.decode<Vec<f32>>(w.note("times")?) catch { _ => { fail BadWeights { why: "$path has no list of steps" } } }
+    Voice {
+        text: TextEncoder.load(mut w, known.len())?, duration: Duration.load(mut w)?, aligner: Aligner.load(mut w)?,
+        sampler: Sampler.load(mut w, move times)?, decoder: Decoder.load(mut w)?,
+    }
+}
+
+/// Says `text` and gives all of its samples: one channel, [[SAMPLE_RATE]] per second, from -1 to 1.
+pub fn Voice.say(v: Voice, text: str, settings: Settings) -> Vec<f32> needs { std.tasks.Tasks } fails { BadSettings } {
+    let speech = v.speech(text, settings)?
+    let all: Vec<f32> = []
+    while speech.next(v) is .Some(part) { all.append_copy(part) }
+    all
+}
+
+/// Prepares `text`, without making any sound yet.
+pub fn Voice.speech(v: Voice, text: str, settings: Settings) -> Speech needs { std.tasks.Tasks } fails { BadSettings } {
+    let Settings { speed, seed, threads } = settings
+    if !(speed >= 0.25 && speed <= 4.0) { fail BadSettings { why: "speed must be from 0.25 to 4, not $speed" } }
+    let width = std.tasks.Tasks.width()
+    Speech {
+        speed, seed, threads: if threads == 0 { (width + 1) / 2 } else { std.num.min(threads, width) },
+        pieces: pieces(spoken(text), speed), piece: 0, latents: [], at: 0, begun: false, shares: [],
+    }
+}
+
+/// The next part of the audio, or `.None` after the last. The parts follow each other without a gap.
+pub fn Speech.next(mut s: Speech, v: Voice) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
+    if s.piece == s.pieces.len() { return .None }
+    if s.at == 0 { s.latents = v.imagine(s.pieces[s.piece].text, s.piece, s) }
+    let frames = s.latents.len() / LATENT
+    let to = std.num.min(s.at + if s.begun { REST } else { FIRST }, frames)
+    s.begun = true
+    let out: Vec<f32> = Vec.with_capacity((to - s.at) * HOP)
+    v.decoder.run_wide(mut s.shares, s.latents, s.at, to, s.threads, mut out)
+    s.at = to
+    if to == frames {
+        let silence = std.f64.round_ties_even(s.pieces[s.piece].pause * SAMPLE_RATE.to_f64()).to_u64()
+        for _ in 0..silence { out.push(0.0) }
+        s.piece += 1
+        s.at = 0
+    }
+    .Some(out)
+}
+
+/// The latents of the piece `text`, the `i`th of a speech.
+priv fn Voice.imagine(v: Voice, text: str, i: u64, s: Speech) -> Vec<f32> needs { std.tasks.Tasks } {
+    let words = Words.new([c == ' ' for c in text.chars()])
+    let h = v.text.run(letter_ids(text))
+    let dur = [d / s.speed.to_f32() for d in v.duration.run(h)]
+    let frames = Timeline.new(words, dur)
+    let cond = v.aligner.run(h, dur, words, frames)
+    // Every piece starts from noise of its own.
+    let seed = s.seed.wrapping_mul(1000003).wrapping_add(i) & 0x7fffffffffffffff
+    v.sampler.run(cond, noise(seed, 4 * frames.frames() * LATENT), s.threads)
+}
+
+/// Decodes frames `from..to` on several threads and adds the samples to `out`.
+priv fn Decoder.run_wide(d: Decoder, mut shares: Vec<Share>, z: [f32], from: u64, to: u64, threads: u64, mut out: Vec<f32>)
+    needs { std.tasks.Tasks } requires z.len() % LATENT == 0 && from < to && to <= z.len() / LATENT && threads > 0
+{
+    let n = std.num.min(threads, (to - from + LEAST - 1) / LEAST)
+    while shares.len() < n { shares.push(Share { state: DecoderState.new(), from: 0, out: [] }) }
+    for i in 0..n {
+        let (a, b) = (from + (to - from) * i / n, from + (to - from) * (i + 1) / n)
+        shares[i].from = a
+        shares[i].out = Vec.filled((b - a) * HOP, 0.0)
+    }
+    std.tasks.par_for_chunks_mut(mut shares.items.slice_mut(0, n), 1) { _, mut some =>
+        for s in mut some { s.decode(d, z) }
+    }
+    for i in 0..n { out.append_copy(shares[i].out) }
+}
+
+/// Decodes this share's frames, as many as `out` has room for.
+priv fn Share.decode(mut s: Share, d: Decoder, z: [f32]) requires z.len() % LATENT == 0 {
+    let (from, to) = (s.from, s.from + s.out.len() / HOP)
+    d.run(mut s.state, z, from, to, mut s.out)
+}

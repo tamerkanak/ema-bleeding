@@ -95,7 +95,7 @@ test "the sampler matches the official package" {
             assert start == noise(0, 4 * t * LATENT)
             let cond = r.read("$i.cond", [t, D])?
             let began = std.perf.now_ns()
-            let latents = sampler.run(cond, start)
+            let latents = sampler.run(cond, start, 4)
             let ms = (std.perf.now_ns() - began).to_f64() / 1000000.0
             let db = snr_db(latents, r.read("$i.latents", [t, LATENT])?)
             std.sys.Stdio.eprintln("piece $i: $t frames, latents $db dB, $ms ms")
@@ -156,5 +156,38 @@ test "decoding a piece in parts gives the samples of decoding it whole" {
             }
             assert snr_db(got, want) > 110.0
         }
+    }
+}
+
+/// What `tools/reference.py` notes about a piece.
+@derive(std.Json) struct Recorded { source: str, text: str, seed: u64, pause: f64, speed: f64, frames: u64 }
+
+test "a whole speech matches the official package on any number of threads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let (weights, reference) = parity_files()
+        let voice = Voice.open(weights)?
+        let r = Weights.open(reference)?
+        defer Weights.close(move r)
+        let notes: Vec<Recorded> = std.json.decode<Vec<Recorded>>(r.note("pieces")?)?
+        let i: u64 = 0
+        while i < notes.len() {
+            // A long text was recorded as several pieces.
+            let first = i
+            let want: Vec<f32> = []
+            while i < notes.len() && notes[i].source == notes[first].source {
+                want.append_copy(r.read("$i.audio", [notes[i].frames * HOP])?)
+                let silence = std.f64.round_ties_even(notes[i].pause * SAMPLE_RATE.to_f64()).to_u64()
+                for _ in 0..silence { want.push(0.0) }
+                i += 1
+            }
+            let alone = voice.say(notes[first].source, Settings { speed: notes[first].speed, threads: 1 })?
+            for threads in [1u64, 2, 3, 4] {
+                let got = voice.say(notes[first].source, Settings { speed: notes[first].speed, threads })?
+                let (db, same) = (snr_db(got, want), got == alone)
+                std.sys.Stdio.eprintln("text $first, $threads threads: $db dB, the samples of one thread: $same")
+                assert db > 90.0
+            }
+        }
+        assert i > 0
     }
 }

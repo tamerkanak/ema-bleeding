@@ -100,15 +100,18 @@ struct Strip {
 struct Head { query: Vec<f32>, key: Vec<f32>, value: Vec<f32>, score: Vec<f32>, out: Vec<f32> }
 
 /// The latents, `[frames][64]`, for one conditioning row per frame. `noise` holds one `[frames][64]`
-/// draw per step.
-pub fn Sampler.run(m: Sampler, cond: [f32], noise: [f32]) -> Vec<f32> needs { std.tasks.Tasks }
-    requires cond.len() % D == 0 && cond.len() > 0 && noise.len() == cond.len() / D * LATENT * m.times.len()
+/// draw per step. The number of threads changes the result by rounding only.
+pub fn Sampler.run(m: Sampler, cond: [f32], noise: [f32], threads: u64) -> Vec<f32> needs { std.tasks.Tasks }
+    requires cond.len() % D == 0 && cond.len() > 0 && noise.len() == cond.len() / D * LATENT * m.times.len() && threads > 0
 {
     let t = cond.len() / D
-    let strips = cut(t, std.tasks.Tasks.width())
+    let strips = cut(t, threads)
     let heads: Vec<Head> = [Head.new(t) for _ in 0..ATTN_HEADS]
+    // How many heads and how many strips each thread takes.
+    let share = (ATTN_HEADS + threads - 1) / threads
+    let some_strips = (strips.len() + threads - 1) / threads
     let turns = Rope.new([i.to_f32() for i in 0..t], ATTN_DIM)
-    std.tasks.par_for_chunks_mut(mut strips, 1) { _, mut some =>
+    std.tasks.par_for_chunks_mut(mut strips, some_strips) { _, mut some =>
         for s in mut some {
             let own = noise[s.from * LATENT..(s.from + s.rows) * LATENT]
             std.slice.copy_from(mut s.latent, own)
@@ -117,8 +120,14 @@ pub fn Sampler.run(m: Sampler, cond: [f32], noise: [f32]) -> Vec<f32> needs { st
     }
     for step in 0..m.times.len() {
         for b in 0..BLOCKS {
-            std.tasks.par_for_chunks_mut(mut heads, 1) { h, mut some => for e in mut some { e.attend(h, strips, turns) } }
-            std.tasks.par_for_chunks_mut(mut strips, 1) { _, mut some =>
+            std.tasks.par_for_chunks_mut(mut heads, share) { k, mut some =>
+                let h = k * share
+                for e in mut some {
+                    e.attend(h, strips, turns)
+                    h += 1
+                }
+            }
+            std.tasks.par_for_chunks_mut(mut strips, some_strips) { _, mut some =>
                 for s in mut some {
                     m.leave(mut s, heads, step, b)
                     if b + 1 < BLOCKS {

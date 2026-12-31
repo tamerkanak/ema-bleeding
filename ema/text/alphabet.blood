@@ -7,8 +7,12 @@ const LETTERS: str = " !\"%&'(),-./:;?abcdefghijklmnopqrstuvwxyzçöüğış"
 priv const FIRST_LETTER: u64 = 2
 priv const OTHER: u64 = 1
 
-/// How many numbers there are.
-fn letter_count() -> u64 { std.text.char_count(LETTERS) + FIRST_LETTER }
+/// What every number stands for, as a weight file lists it.
+fn vocabulary() -> Vec<str> {
+    let all: Vec<str> = ["<pad>", "<unk>"]
+    for c in LETTERS.chars() { all.push(std.text.from_scalar(c)) }
+    all
+}
 
 /// The number of the character `c`.
 priv fn letter_id(c: u32) -> Option<u64> {
