@@ -1,0 +1,22 @@
+# Blood build output
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/dist/
+
+# Model weights and reference tensors: downloaded or generated, never committed
+*.pt
+*.safetensors
+
+# Python tools
+__pycache__/
+.venv/
+
+# Audio written while trying things out
+*.wav
+!docs/samples/*.wav

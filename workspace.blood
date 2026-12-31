@@ -1,0 +1,5 @@
+/// EMA Lightning in Blood: the engine as a library, and a command line program on top of it.
+Workspace {
+    members: ["ema"]
+    toolchain: "0.0.29"
+}

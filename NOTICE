@@ -1,0 +1,23 @@
+EMA Bleeding
+Copyright 2027 Tamer Kanak
+
+This project runs EMA Lightning, a Turkish text-to-speech model by Canberk
+Aslan, on an inference engine written from scratch in Blood. It is an
+independent port, not an official release of the EMA Lightning project.
+
+The model's architecture, its weights and the behaviour this engine reproduces
+come from:
+
+  EMA Lightning, by Canberk Aslan, Apache License 2.0
+  https://huggingface.co/canberkkkkkk/ema-lightning
+  https://github.com/canberk7/ema-lightning
+
+The converted weight file, ema-lightning.safetensors, holds the numbers of that
+project's ema.pt and decoder.pt in another layout: weight normalization is
+folded in and some axes are reordered. Nothing was retrained or quantized.
+
+The reading rules for numbers, dates, amounts and abbreviations follow the
+behaviour of:
+
+  normalizer-tr, by Erdem Tuna, Apache License 2.0
+  https://github.com/erdemtuna/normalizer-tr

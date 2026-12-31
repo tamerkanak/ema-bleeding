@@ -1,0 +1,8 @@
+/// `ema`: EMA Lightning, a Turkish text-to-speech model, on the CPU in pure Blood. No C code, no
+/// foreign calls and no dependencies beyond `std`.
+Package {
+    name: "ema"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Env, .Stdio, .Scheduler]
+}
