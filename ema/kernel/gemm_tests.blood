@@ -1,0 +1,46 @@
+namespace ema
+
+/// `y = x * w + bias`, one value at a time and in double precision.
+fn ref_matmul(w: [f32], bias: [f32], n_in: u64, n_out: u64, x: [f32], xs: u64, rows: u64) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for r in 0..rows {
+        for j in 0..n_out {
+            let sum: f64 = if bias.len() > 0 { bias[j].to_f64() } else { 0.0 }
+            for i in 0..n_in { sum = sum + x[r * xs + i].to_f64() * w[i * n_out + j].to_f64() }
+            y.push(sum.to_f32())
+        }
+    }
+    y
+}
+
+/// Values in -1..1 that differ from place to place, the same on every run.
+fn test_values(n: u64, seed: u64) -> Vec<f32> {
+    let rng = std.rand.seeded(seed)
+    [(rng.next() % 2000001).to_f32() / 1000000.0 - 1.0 for _ in 0..n]
+}
+
+fn largest_gap(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    let gap: f32 = 0.0
+    for i in 0..a.len() { gap = std.f32.max(gap, std.f32.abs(a[i] - b[i])) }
+    gap
+}
+
+test "matmul matches the scalar product for every row count and width" {
+    for n_out in [1u64, 8, 16, 17, 40] {
+        for rows in 1..=14 {
+            let (n_in, xs): (u64, u64) = (23, 7)
+            let w = test_values(n_in * n_out, n_out)
+            let bias = if rows % 2 == 0 { test_values(n_out, 5) } else { [] }
+            let x = test_values(xs * rows + n_in, rows)
+            let ys = padded(n_out) + 3
+            let y: Vec<f32> = Vec.filled(ys * rows, 9.0)
+            Packed.new(w, bias, n_in, n_out).apply(x, xs, rows, mut y, ys)
+            let got: Vec<f32> = []
+            for r in 0..rows { got.append_copy(y.slice(r * ys, r * ys + n_out)) }
+            assert largest_gap(got, ref_matmul(w, bias, n_in, n_out, x, xs, rows)) < 0.000002
+            // Nothing is written between the padded rows.
+            for r in 0..rows { assert y[r * ys + ys - 1] == 9.0 }
+        }
+    }
+}

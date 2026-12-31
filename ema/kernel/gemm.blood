@@ -1,0 +1,182 @@
+// Kernel: matmul walks a packed matrix sixteen columns at a time, six or four rows per step, one FMA register per eight outputs.
+// Reference: ema/kernel/gemm_tests.blood#ref_matmul
+// Test: ema/kernel/gemm_tests.blood#matmul matches the scalar product for every row count and width
+/// The one matrix product everything else is built from: `y = x * w + bias`, with `w` packed ahead
+/// of time into panels of sixteen columns.
+namespace ema
+
+/// Columns per panel: two AVX2 registers, or four NEON registers.
+pub const PANEL: u64 = 16
+
+/// A matrix packed for multiplication from the right, and the bias added to each output column.
+/// Panel `p` holds columns `16p..16p + 16`, row after row; missing columns are zero.
+pub struct Packed { pub n_in: u64, pub n_out: u64, w: Vec<f32>, bias: Vec<f32> }
+
+/// Columns `n` takes up once padded to whole panels.
+pub fn padded(n: u64) -> u64 { (n + PANEL - 1) / PANEL * PANEL }
+
+/// Packs `w`, stored `[n_in][n_out]`, with `bias` (empty for none).
+pub fn Packed.new(w: [f32], bias: [f32], n_in: u64, n_out: u64) -> Packed
+    requires w.len() == n_in * n_out && (bias.len() == 0 || bias.len() == n_out) && n_in < 65536 && n_out < 65536
+{
+    let width = padded(n_out)
+    let packed: Vec<f32> = Vec.filled(n_in * width, 0.0)
+    for i in 0..n_in {
+        for j in 0..n_out {
+            packed[j / PANEL * PANEL * n_in + i * PANEL + j % PANEL] = w[i * n_out + j]
+        }
+    }
+    let b: Vec<f32> = Vec.filled(width, 0.0)
+    for j in 0..bias.len() { b[j] = bias[j] }
+    Packed { n_in, n_out, w: packed, bias: b }
+}
+
+/// `y[r] = x[r] * m + bias` for every row `r`. Rows of `x` start `xs` apart and may overlap, which is
+/// how a convolution over time becomes a plain product. Rows of `y` start `ys` apart and are written
+/// up to the padded width of `m`.
+pub fn Packed.apply(m: Packed, x: [f32], xs: u64, rows: u64, mut y: [f32], ys: u64) {
+    matmul(m.w, m.bias, m.n_in, x, xs, rows, mut y, ys)
+}
+
+/// [[Packed.apply]] on bare slices: `w` is `[panel][n][16]` and `bias` holds one value per column.
+fn matmul(w: [f32], bias: [f32], n: u64, x: [f32], xs: u64, rows: u64, mut y: [f32], ys: u64)
+    requires n > 0 && n < 65536 && xs < 65536 && ys < 65536 && bias.len() % 16 == 0 && w.len() == bias.len() * n
+{
+    let panels = bias.len() / PANEL
+    for p in 0..panels {
+        let pw = w[p * n * PANEL..(p + 1) * n * PANEL]
+        let pb = bias[p * PANEL..(p + 1) * PANEL]
+        let at = p * PANEL
+        let r: u64 = 0
+        while rows >= r + 6 {
+            mk6(n, pw, pb, x[r * xs..], xs, mut y[r * ys + at..], ys)
+            r += 6
+        }
+        // The last rows run as a full step that ends on the last row. The rows it repeats come out
+        // the same, so writing them twice does no harm.
+        if r < rows {
+            if rows == 5 {
+                mk4(n, pw, pb, x, xs, mut y[at..], ys)
+                mk4(n, pw, pb, x[xs..], xs, mut y[ys + at..], ys)
+            } else if rows - r == 5 {
+                mk6(n, pw, pb, x[(rows - 6) * xs..], xs, mut y[(rows - 6) * ys + at..], ys)
+            } else if rows >= 4 {
+                mk4(n, pw, pb, x[(rows - 4) * xs..], xs, mut y[(rows - 4) * ys + at..], ys)
+            } else {
+                while r < rows {
+                    mk1(n, pw, pb, x[r * xs..], mut y[r * ys + at..])
+                    r += 1
+                }
+            }
+        }
+    }
+}
+
+@inline(never)
+priv fn mk6(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64)
+    requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= xs * 5 + n && y.len() >= ys * 5 + 16
+        && xs < 65536 && ys < 65536 && n < 65536
+{
+    let b0 = std.simd.f32x8.load_slice(b, 0)
+    let b1 = std.simd.f32x8.load_slice(b, 8)
+    let (a0, a1, a2, a3, a4, a5) = (b0, b0, b0, b0, b0, b0)
+    let (c0, c1, c2, c3, c4, c5) = (b1, b1, b1, b1, b1, b1)
+    let x0 = x[0..n]
+    let x1 = x[xs..xs + n]
+    let x2 = x[xs * 2..xs * 2 + n]
+    let x3 = x[xs * 3..xs * 3 + n]
+    let x4 = x[xs * 4..xs * 4 + n]
+    let x5 = x[xs * 5..xs * 5 + n]
+    let ww = w[0..n * 16]
+    for i in 0..n {
+        let w0 = std.simd.f32x8.load_slice(ww, i * 16)
+        let w1 = std.simd.f32x8.load_slice(ww, i * 16 + 8)
+        let v0 = std.simd.f32x8.splat(x0[i])
+        a0 = std.simd.f32x8.fma(v0, w0, a0)
+        c0 = std.simd.f32x8.fma(v0, w1, c0)
+        let v1 = std.simd.f32x8.splat(x1[i])
+        a1 = std.simd.f32x8.fma(v1, w0, a1)
+        c1 = std.simd.f32x8.fma(v1, w1, c1)
+        let v2 = std.simd.f32x8.splat(x2[i])
+        a2 = std.simd.f32x8.fma(v2, w0, a2)
+        c2 = std.simd.f32x8.fma(v2, w1, c2)
+        let v3 = std.simd.f32x8.splat(x3[i])
+        a3 = std.simd.f32x8.fma(v3, w0, a3)
+        c3 = std.simd.f32x8.fma(v3, w1, c3)
+        let v4 = std.simd.f32x8.splat(x4[i])
+        a4 = std.simd.f32x8.fma(v4, w0, a4)
+        c4 = std.simd.f32x8.fma(v4, w1, c4)
+        let v5 = std.simd.f32x8.splat(x5[i])
+        a5 = std.simd.f32x8.fma(v5, w0, a5)
+        c5 = std.simd.f32x8.fma(v5, w1, c5)
+    }
+    std.simd.f32x8.store_slice(a0, mut y, 0)
+    std.simd.f32x8.store_slice(c0, mut y, 8)
+    std.simd.f32x8.store_slice(a1, mut y, ys)
+    std.simd.f32x8.store_slice(c1, mut y, ys + 8)
+    std.simd.f32x8.store_slice(a2, mut y, ys * 2)
+    std.simd.f32x8.store_slice(c2, mut y, ys * 2 + 8)
+    std.simd.f32x8.store_slice(a3, mut y, ys * 3)
+    std.simd.f32x8.store_slice(c3, mut y, ys * 3 + 8)
+    std.simd.f32x8.store_slice(a4, mut y, ys * 4)
+    std.simd.f32x8.store_slice(c4, mut y, ys * 4 + 8)
+    std.simd.f32x8.store_slice(a5, mut y, ys * 5)
+    std.simd.f32x8.store_slice(c5, mut y, ys * 5 + 8)
+}
+
+@inline(never)
+priv fn mk4(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64)
+    requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= xs * 3 + n && y.len() >= ys * 3 + 16
+        && xs < 65536 && ys < 65536 && n < 65536
+{
+    let b0 = std.simd.f32x8.load_slice(b, 0)
+    let b1 = std.simd.f32x8.load_slice(b, 8)
+    let (a0, a1, a2, a3) = (b0, b0, b0, b0)
+    let (c0, c1, c2, c3) = (b1, b1, b1, b1)
+    let x0 = x[0..n]
+    let x1 = x[xs..xs + n]
+    let x2 = x[xs * 2..xs * 2 + n]
+    let x3 = x[xs * 3..xs * 3 + n]
+    let ww = w[0..n * 16]
+    for i in 0..n {
+        let w0 = std.simd.f32x8.load_slice(ww, i * 16)
+        let w1 = std.simd.f32x8.load_slice(ww, i * 16 + 8)
+        let v0 = std.simd.f32x8.splat(x0[i])
+        a0 = std.simd.f32x8.fma(v0, w0, a0)
+        c0 = std.simd.f32x8.fma(v0, w1, c0)
+        let v1 = std.simd.f32x8.splat(x1[i])
+        a1 = std.simd.f32x8.fma(v1, w0, a1)
+        c1 = std.simd.f32x8.fma(v1, w1, c1)
+        let v2 = std.simd.f32x8.splat(x2[i])
+        a2 = std.simd.f32x8.fma(v2, w0, a2)
+        c2 = std.simd.f32x8.fma(v2, w1, c2)
+        let v3 = std.simd.f32x8.splat(x3[i])
+        a3 = std.simd.f32x8.fma(v3, w0, a3)
+        c3 = std.simd.f32x8.fma(v3, w1, c3)
+    }
+    std.simd.f32x8.store_slice(a0, mut y, 0)
+    std.simd.f32x8.store_slice(c0, mut y, 8)
+    std.simd.f32x8.store_slice(a1, mut y, ys)
+    std.simd.f32x8.store_slice(c1, mut y, ys + 8)
+    std.simd.f32x8.store_slice(a2, mut y, ys * 2)
+    std.simd.f32x8.store_slice(c2, mut y, ys * 2 + 8)
+    std.simd.f32x8.store_slice(a3, mut y, ys * 3)
+    std.simd.f32x8.store_slice(c3, mut y, ys * 3 + 8)
+}
+
+@inline(never)
+priv fn mk1(n: u64, w: [f32], b: [f32], x: [f32], mut y: [f32])
+    requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= n && y.len() >= 16 && n < 65536
+{
+    let a0 = std.simd.f32x8.load_slice(b, 0)
+    let c0 = std.simd.f32x8.load_slice(b, 8)
+    let x0 = x[0..n]
+    let ww = w[0..n * 16]
+    for i in 0..n {
+        let v0 = std.simd.f32x8.splat(x0[i])
+        a0 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(ww, i * 16), a0)
+        c0 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(ww, i * 16 + 8), c0)
+    }
+    std.simd.f32x8.store_slice(a0, mut y, 0)
+    std.simd.f32x8.store_slice(c0, mut y, 8)
+}
