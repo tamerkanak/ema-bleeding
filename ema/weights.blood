@@ -1,0 +1,123 @@
+/// Reads a `.safetensors` file tensor by tensor. Loading a model this way never holds the whole
+/// file in memory: one tensor is read, packed for the kernels, and let go before the next.
+namespace ema
+
+/// Why a weight file cannot be used.
+@derive(Show) pub struct BadWeights { pub why: str }
+
+/// Where one tensor lies in the file, and its shape.
+struct Slot { shape: Vec<u64>, at: u64, len: u64 }
+
+/// An open weight file.
+pub linear struct Weights { fd: std.os.Fd, slots: Map<str, Slot>, meta: Map<str, str>, raw: std.bytes.Bytes }
+
+priv const HEADER_CAP: u64 = 16777216
+
+/// Opens `path` and reads its table of tensors.
+pub fn Weights.open(path: str) -> Weights needs { std.sys.Fs } fails { std.sys.IoError, BadWeights } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let raw = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 8, mut raw)?
+    let start = std.bytes.Reader.new(raw.view_of())
+    let head = start.u64_le() ?? 0
+    if head == 0 || head > HEADER_CAP || size < 8 + head { fail BadWeights { why: "$path is not a safetensors file" } }
+    raw.clear()
+    let _ = std.sys.Fs.read_at(fd, 8, head, mut raw)?
+    let (slots, meta) = read_header(raw.view_of(), 8 + head, size) catch {
+        std.json.Bad { .. } => { fail BadWeights { why: "$path has a damaged header" } },
+        _ => ?,
+    }
+    Weights { fd, slots, meta, raw }
+}
+
+/// Closes the file.
+pub fn Weights.close(move w: Weights) needs { std.sys.Fs } {
+    let Weights { fd, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The text stored under `key` in the file's metadata.
+pub fn Weights.note(w: Weights, key: str) -> str fails { BadWeights } {
+    match w.meta.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => { fail BadWeights { why: "the weight file has no metadata entry \"$key\"" } },
+    }
+}
+
+/// Whether the file holds a tensor called `name`.
+pub fn Weights.has(w: Weights, name: str) -> bool { w.slots.contains(name) }
+
+/// The shape of the tensor called `name`.
+pub fn Weights.shape(w: Weights, name: str) -> Vec<u64> fails { BadWeights } {
+    match w.slots.get_view(name) {
+        .Some(s) => s.shape.clone(),
+        .None => { fail BadWeights { why: "the weight file has no tensor \"$name\"" } },
+    }
+}
+
+/// Reads the float32 tensor called `name`, which must have exactly `shape`.
+pub fn Weights.read(mut w: Weights, name: str, shape: [u64]) -> Vec<f32>
+    needs { std.sys.Fs } fails { std.sys.IoError, BadWeights }
+{
+    let (at, len) = match w.slots.get_view(name) {
+        .Some(s) => {
+            if s.shape.view_of() != shape { fail BadWeights { why: "tensor \"$name\" has an unexpected shape" } }
+            (s.at, s.len)
+        },
+        .None => { fail BadWeights { why: "the weight file has no tensor \"$name\"" } },
+    }
+    w.raw.clear()
+    let got = std.sys.Fs.read_at(w.fd, at, len, mut w.raw)?
+    if got != len { fail BadWeights { why: "the weight file ends inside tensor \"$name\"" } }
+    floats_of(w.raw.view_of())
+}
+
+/// The little-endian float32 values in `raw`.
+fn floats_of(raw: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(raw.len() / 4, 0.0)
+    copy_floats(raw, mut out)
+    out
+}
+
+priv fn copy_floats(raw: [u8], mut out: [f32]) requires raw.len() / 4 == out.len() {
+    let whole = out.len() / 8 * 8
+    let at: u64 = 0
+    while at < whole {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(raw, at * 4), mut out, at)
+        at += 8
+    }
+    let rest = std.bytes.Reader.new(raw[whole * 4..])
+    for i in whole..out.len() { out[i] = std.f32.from_bits(rest.u32_le() ?? 0) }
+}
+
+priv fn read_header(json: [u8], base: u64, size: u64) -> (Map<str, Slot>, Map<str, str>) fails { std.json.Bad, BadWeights } {
+    let slots: Map<str, Slot> = Map.new()
+    let meta: Map<str, str> = Map.new()
+    let doc = std.json.Cursor.new(json)
+    while doc.next_field()? is .Some(entry) {
+        let name = entry.key_str()?
+        if name == "__metadata__" {
+            let notes = entry.value
+            while notes.next_field()? is .Some(note) { meta.insert(note.key_str()?, note.value.as_str()?) }
+        } else {
+            if entry.value.field("dtype")?.as_str()? != "F32" { fail BadWeights { why: "tensor \"$name\" is not float32" } }
+            let shape: Vec<u64> = []
+            let dims = entry.value.field("shape")?
+            let count: u64 = 1
+            while dims.next_elem()? is .Some(d) {
+                let n = d.as_u64()?
+                count = count.saturating_mul(n)
+                shape.push(n)
+            }
+            let span = entry.value.field("data_offsets")?
+            let (from, to) = (span.index(0)?.as_u64()?, span.index(1)?.as_u64()?)
+            if from > to || to > size - base || to - from != count.saturating_mul(4) {
+                fail BadWeights { why: "tensor \"$name\" lies outside the file" }
+            }
+            slots.insert(name, Slot { shape, at: base + from, len: to - from })
+        }
+    }
+    (slots, meta)
+}

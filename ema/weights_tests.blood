@@ -1,0 +1,46 @@
+namespace ema
+
+/// A weight file with one 2 x 5 tensor and one note.
+fn sample_file(data_len: u64) -> Vec<u8> {
+    let head = r#"{"__metadata__":{"format":"demo"},"a.weight":{"dtype":"F32","shape":[2,5],"data_offsets":[0,40]}}"#
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(head.len())
+    out.push_str(head)
+    for i in 0..data_len / 4 { out.push_u32_le(std.f32.to_bits(i.to_f32() * 0.5 - 1.0)) }
+    out.into_vec()
+}
+
+test "Weights reads a tensor and its metadata" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("m.safetensors", sample_file(40))?
+        let w = Weights.open("m.safetensors")?
+        defer Weights.close(move w)
+        assert w.note("format")? == "demo"
+        assert w.has("a.weight") && !w.has("b.weight")
+        assert w.shape("a.weight")? == [2, 5]
+        let v = w.read("a.weight", [2, 5])?
+        assert v == [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+    }
+}
+
+/// Why opening `path` fails, or nothing when it does not.
+fn refusal(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let w = Weights.open(path)?
+        Weights.close(move w)
+        ""
+    } catch {
+        BadWeights { why } => why,
+        std.sys.IoError { .. } => "cannot be read",
+    }
+}
+
+test "Weights refuses what it cannot use" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("short.safetensors", sample_file(36))?
+        assert refusal("short.safetensors") == "tensor \"a.weight\" lies outside the file"
+        std.sys.Fs.write("text.safetensors", std.bytes.of_str("hello, this is not a weight file"))?
+        assert refusal("text.safetensors") == "text.safetensors is not a safetensors file"
+        assert refusal("missing.safetensors") == "cannot be read"
+    }
+}
