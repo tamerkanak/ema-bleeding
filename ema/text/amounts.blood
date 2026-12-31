@@ -1,0 +1,483 @@
+/// Reads numbers, percentages, measures and money.
+namespace ema
+
+/// What a written number may be, besides a number with its endings.
+@derive(Copy, Eq) enum Form {
+    /// Nothing else.
+    Bare,
+    /// Digits in groups of three with dots between them: `1.250`.
+    Grouped,
+    /// Digits and a period, which make an ordinal: `3.`.
+    Nth,
+}
+
+/// A number read with its endings.
+struct Counted {
+    said: str,
+    /// Whole, not negative, and not an ordinal.
+    plain: bool,
+    /// Whole and not negative.
+    count: bool,
+    /// Written with dots between groups of three, where a dot could also mean a decimal.
+    grouped: bool,
+}
+
+/// `text` as a word and up to two endings, each after an apostrophe.
+priv fn split_endings(text: str) -> Option<Vec<str>> {
+    let parts = apostrophe_parts(text)
+    if parts.len() > 3 { return .None }
+    for i in 1..parts.len() { if parts[i] == "" { return .None } }
+    .Some(parts)
+}
+
+/// Reads a number with its endings: `5`, `5'te`, `5.'nin`, `5'inci'de`, `5'lik`.
+fn read_number(text: str, form: Form) -> Option<Counted> {
+    let nth = form == .Nth
+    let parts = split_endings(text) ?? return .None
+    let bare = parts.len() == 1
+    let period = parts[0].ends_with(".")
+    if nth && !period && bare { return .None }
+    let body = parts[0][..parts[0].len() - (if period { 1 } else { 0 })].clone()
+    let n = Number.parse(body, false) ?? return .None
+    if n.grouped && form != .Grouped { return .None }
+    let (said, whole, count) = (n.say(), n.decimals == "", n.is_count())
+    let stem = stem_of(said)
+    if period {
+        if bare && !nth || parts.len() > 2 || !whole || n.grouped { return .None }
+        said = ordinal(said)
+        if !bare { said = with_suffix(said, parts[1], true) ?? return .None }
+        return .Some(Counted { said, plain: false, count, grouped: false })
+    }
+    if bare { return .Some(Counted { said, plain: count && whole, count, grouped: n.grouped }) }
+    let letters = ordinal_letters(stem)
+    if whole && parts[1].starts_with(letters) {
+        said = ordinal(said)
+        let rest = parts[1][letters.len()..].clone()
+        if rest != "" && parts.len() > 2 { return .None }
+        if parts.len() > 2 { rest = parts[2].clone() }
+        if rest != "" { said = with_suffix(said, rest, true) ?? return .None }
+        return .Some(Counted { said, plain: false, count, grouped: n.grouped })
+    }
+    if nth || parts.len() > 2 { return .None }
+    if whole && n.sign == "" && parts[1] == lik_letters(stem) {
+        said.push(parts[1])
+    } else {
+        said = with_suffix(said, parts[1], true) ?? return .None
+    }
+    .Some(Counted { said, plain: count && whole, count, grouped: n.grouped })
+}
+
+/// Says `number`, which stands next to a percent sign, with its ending.
+priv fn read_percent(number: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() > 2 { return .None }
+    let n = Number.parse(number, false) ?? return .None
+    let said = n.say()
+    if parts.len() == 2 {
+        if parts[1] == lik_letters(stem_of(said)) { said.push(parts[1]) } else { said = with_suffix(said, parts[1], true) ?? return .None }
+    }
+    .Some("yüzde $said")
+}
+
+/// Says `number` with the unit or currency `label` and the ending written after it.
+fn read_amount(number: str, label: str, suffix: str) -> Option<str> {
+    if currency(label) is .Some(c) { return read_money(number, c, suffix) }
+    let n = Number.parse(number, false) ?? return .None
+    let name = unit(label) ?? return .None
+    let said = "${n.say()} $name"
+    if suffix == "" { return .Some(said) }
+    if suffix != lik_letters(stem_of(name)) { return with_suffix(said, suffix, true) }
+    if name.contains(" ") { return .None }
+    said.push(suffix)
+    .Some(said)
+}
+
+/// Says an amount of money. The ending is written for the label as it is heard, `TL'ye`, and moves to
+/// the last word that is said: `liraya`, or `kuruşa` when there is a hundredth.
+priv fn read_money(number: str, c: Currency, suffix: str) -> Option<str> {
+    let n = money_value(number) ?? return .None
+    let part = hundredths(n.decimals) ?? return .None
+    let front = "${n.sign}${cardinal(n.whole)}"
+    let full = if part > 0 { "$front ${c.major} ${cardinal(part)} ${c.minor}" } else { "$front ${c.major}" }
+    if suffix == "" { return .Some(full) }
+    // `Türk lirası` is a compound: with an owner or a plural its own ending gives way.
+    let lira = part == 0 && c.major == "Türk lirası"
+    let head = if lira { "$front Türk lira" } else { full.clone() }
+    let heard = stem_of(c.heard)
+    if suffix == lik_letters(heard) { return .Some("$head${lik_letters(stem_of(head))}") }
+    read_tail(heard, suffix, true, |t| {
+        let compound = lira && (t.plural || t.owner > 0)
+        let said = if compound { head.clone() } else { full.clone() }
+        let tail = t
+        if compound && t.owner == 0 { tail.owner = 3 }
+        tail.put(stem_of(said), mut said)
+        said
+    })
+}
+
+/// An amount of money, which may also be written with a dot before the hundredths: `2450.75`.
+priv fn money_value(text: str) -> Option<Number> {
+    if Number.parse(text, true) is .Some(n) { return .Some(n) }
+    let parts = text.split(".")
+    if parts.len() != 2 || parts[1].len() > 2 { return .None }
+    Number.parse("${parts[0]},${parts[1]}", true)
+}
+
+/// Reads one side of a multiplication as an amount: `5 kg`, `5kg`, `₺ 5`.
+fn read_operand(text: str) -> Option<str> {
+    let space = text.find(" ") ?? text.len()
+    if space < text.len() && is_label(text[..space]) { return read_labelled(text[space + 1..].clone(), text[..space].clone()) }
+    let (body, suffix) = split_ending(text) ?? return .None
+    if attached_label(body) is .Some((number, label)) && is_label(label) { return read_amount(number.trim().clone(), label, suffix) }
+    let last = body.rfind(" ") ?? return .None
+    if is_label(body[last + 1..]) { read_amount(body[..last].clone(), body[last + 1..].clone(), suffix) } else { .None }
+}
+
+/// Reads `number` after its label. The ending is on the label, or on the number when the label is a sign.
+priv fn read_labelled(number: str, label: str) -> Option<str> {
+    if is_currency_sign(first_char(label)) && !label.contains("'") && !label.contains("’") {
+        let (body, suffix) = split_ending(number) ?? return .None
+        return read_amount(body, label, suffix)
+    }
+    let (name, suffix) = split_ending(label) ?? return .None
+    read_amount(number, name, suffix)
+}
+
+/// Whether `text` is a currency, or looks like the three letters of one.
+fn is_currency_like(text: str) -> bool {
+    let base = base_of(text)
+    if currency(base) is .Some(_) { return true }
+    if base.len() != 3 || unit_like(base) || is_initialism(base) { return false }
+    for c in base.chars() { if c < 'A' || c > 'Z' { return false } }
+    true
+}
+
+/// Whether `text` is a number with a currency behind it.
+priv fn is_money_tail(text: str) -> bool {
+    let (number, label) = attached_label(text) ?? return false
+    number != "" && text.starts_with(number) && is_currency_like(label)
+}
+
+/// Whether `text` belongs to a number in front of it.
+priv fn is_amount_tail(text: str) -> bool {
+    let base = base_of(text)
+    base == "" || base == "%" || is_label(base) || unread_unit(base) || unread_unit(std.text.ascii_upper_str(base)) || is_currency_like(base) || unit_like(base)
+}
+
+/// Whether `text` looks like a unit that has no reading.
+priv fn is_odd_unit(text: str) -> bool {
+    if unit_like(text) { return true }
+    if !is_letter(first_char(text)) { return false }
+    match text { "Μg" | "μG" | "µG" | "ug" | "oz" | "cl" | "dl" => { return true }, _ => {} }
+    text.contains("/") || text.contains("^") || text.contains("²") || text.contains("³")
+}
+
+fn is_operator(text: str) -> bool {
+    match text { "/" | "-" | "–" | "—" | ":" | "x" | "×" | "^" | "+" | "=" | "*" | "÷" | "<" | ">" | "≤" | "≥" | "≈" | "±" => true, _ => false }
+}
+
+/// Reading `said` of the pieces `first` to `last`, or the pieces as written when there is none.
+fn Page.either(p: Page, first: u64, last: u64, move said: Option<str>, how: Literal) -> Found {
+    match said { .Some(s) => p.found(last, s), .None => p.as_written(first, last, how) }
+}
+
+/// Reads `%5`, `% 5` and `5%`.
+fn Page.percent(p: Page, i: u64) -> Option<Found> {
+    if p.word(i) == "%" && p.next_to(i) && has_digit(p.word(i + 1)) {
+        let said = match split_endings(p.word(i + 1)) { .Some(parts) => read_percent(parts[0], parts), .None => Option<str>.None }
+        return .Some(p.either(i, i + 1, said, .Words))
+    }
+    let parts = split_endings(p.word(i)) ?? return .None
+    let base = parts[0].clone()
+    let number = if base.starts_with("%") { base[1..].clone() } else if base.ends_with("%") { base[..base.len() - 1].clone() } else { return .None }
+    .Some(p.either(i, i, read_percent(number, parts), .Words))
+}
+
+/// Whether the word after `i` makes the number an ordinal, as in `3. kat` and `II. Dünya Savaşı`.
+priv fn Page.ordinal_ahead(p: Page, i: u64) -> bool {
+    if !p.next_to(i) { return false }
+    let next = lower_tr(p.word(i + 1))
+    if next == "dünya" && p.next_to(i + 1) {
+        let parts = apostrophe_parts(lower_tr(p.word(i + 2)))
+        return parts[0] == "savaşı" && (parts.len() == 1 || parts.len() == 2 && (parts[1] == "nda" || parts[1] == "ndan" || parts[1] == "na" || parts[1] == "nı" || parts[1] == "nın"))
+    }
+    match next { "yüzyıl" | "yüzyılda" | "yüzyıldan" | "yüzyıla" | "yüzyılı" | "yüzyılın" => true, _ => takes_ordinal(next) }
+}
+
+/// Reads ordinals, numbers with endings, and Roman numerals. A Roman numeral that nothing marks as an
+/// ordinal is spelled.
+fn Page.numeral(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    let base = base_of(word)
+    let nth = word.ends_with(".") && p.ordinal_ahead(i)
+    if base.ends_with(".") || base.len() < word.len() {
+        if read_number(word, .Bare) is .Some(n) { return .Some(p.found(i, n.said)) }
+    }
+    if nth && read_number(word, .Nth) is .Some(n) { return .Some(p.found(i, n.said)) }
+    while base.ends_with(".") { base = base[..base.len() - 1].clone() }
+    if base == "" || !only_roman(base) { return .None }
+    if nth {
+        let said: Option<str> = match roman(word[..word.len() - 1].clone()) { .Some(n) => .Some(ordinal(cardinal(n))), .None => .None }
+        return .Some(p.either(i, i, said, .Spelled))
+    }
+    .Some(p.letter(i) ?? p.as_written(i, i, .Spelled))
+}
+
+/// A capital that stands alone, by its name.
+fn Page.letter(p: Page, i: u64) -> Option<Found> {
+    let c = first_char(p.word(i))
+    if !p.tokens[i].alone || std.text.lower_char(c) == c { return .None }
+    let name = letter_name(c) ?? return .None
+    .Some(p.found(i, name))
+}
+
+/// Where the amount of money that starts at `i` ends, when it is written in several pieces: `1 234 TL`.
+fn Page.money_end(p: Page, i: u64) -> Option<u64> {
+    if !is_numeric(p.word(i)) { return .None }
+    let end = p.number_end(i)
+    if !p.next_to(end) { return .None }
+    if end > i && is_currency_like(p.word(end + 1)) || is_money_tail(p.word(end + 1)) { .Some(end + 1) } else { .None }
+}
+
+/// Reads an amount: a number with its unit or currency before it, behind it or attached to it.
+fn Page.amount(p: Page, i: u64) -> Option<Found> {
+    if p.range(i) is .Some(found) { return .Some(found) }
+    let word = p.word(i)
+    let near = p.next_to(i)
+    if near && is_label(word) && has_digit(p.word(i + 1)) {
+        let end = if is_currency_like(word) { p.amount_end(i + 1) } else { i + 1 }
+        return .Some(p.settle(i, end, read_labelled(p.span(i + 1, end), word)))
+    }
+    if p.money_end(i) is .Some(end) { return .Some(p.settle(i, end, p.money_behind(i, end))) }
+    if attached_label(word) is .Some((number, label)) {
+        if !is_label(label) { return .Some(p.as_written(i, i, .Amount)) }
+        if near && is_currency_sign(first_char(word)) && word.len() == number.len() + label.len() && is_numeric(number) {
+            let next = p.word(i + 1)
+            if is_money_tail(next) || split_ending(next) is .Some((body, _)) && is_numeric(body) {
+                let end = p.amount_end(i + 1)
+                return .Some(p.settle(i, end, read_labelled(p.text[p.tokens[i].from + label.len()..p.tokens[end].to], label)))
+            }
+        }
+        let said = match split_ending(word) { .Some((_, suffix)) => read_amount(number, label, suffix), .None => Option<str>.None }
+        return .Some(p.settle(i, i, said))
+    }
+    if !near { return .None }
+    let next = p.word(i + 1)
+    if is_label(next) && has_digit(word) {
+        let said = match split_ending(next) { .Some((label, suffix)) => read_amount(word, label, suffix), .None => Option<str>.None }
+        return .Some(p.settle(i, i + 1, said))
+    }
+    if is_numeric(base_of(word)) && !word.contains("–") && is_odd_unit(next) { .Some(p.as_written(i, i + 1, .Amount)) } else { .None }
+}
+
+/// Reads the pieces `first` to `end`, the last of which is a currency or ends in one.
+priv fn Page.money_behind(p: Page, first: u64, end: u64) -> Option<str> {
+    let last = p.word(end)
+    let (_, suffix) = split_ending(last) ?? return .None
+    if attached_label(last) is .Some((number, label)) {
+        if currency(label) is .None { return .None }
+        return read_amount(p.text[p.tokens[first].from..p.tokens[end].from + number.len()], label, suffix)
+    }
+    if currency(base_of(last)) is .None { return .None }
+    read_amount(p.span(first, end - 1), base_of(last), suffix)
+}
+
+/// The last piece of the amount that starts at `i`, after its currency.
+priv fn Page.amount_end(p: Page, i: u64) -> u64 {
+    let end = p.number_end(i)
+    if !p.next_to(end) { return end }
+    let next = p.word(end + 1)
+    if is_money_tail(next) { return end + 1 }
+    match split_ending(next) { .Some((body, suffix)) => if suffix != "" && is_numeric(body) { end + 1 } else { end }, .None => end }
+}
+
+/// Accepts `said` for the pieces `first` to `last`, unless what follows shows that they are part of
+/// something larger, a calculation or a second unit, which is then said as written.
+priv fn Page.settle(p: Page, first: u64, last: u64, move said: Option<str>) -> Found {
+    let end = last
+    while p.next_to(end) && p.next_to(end + 1) && is_operator(p.word(end + 1)) && has_digit(p.word(end + 2)) {
+        end += 2
+        if p.next_to(end) && is_label(p.word(end + 1)) { end += 1 }
+    }
+    if end > last { return p.as_written(first, end, .Amount) }
+    if p.next_to(last) && is_amount_tail(p.word(last + 1)) { return p.as_written(first, last + 1, .Amount) }
+    p.either(first, last, said, .Amount)
+}
+
+/// Reads `10-15 kişi` and `10 - 15 km`.
+priv fn Page.range(p: Page, i: u64) -> Option<Found> {
+    if !is_numeric(p.word(i)) { return .None }
+    for end in i..i + 3 {
+        if end > i && !p.next_to(end - 1) || !p.next_to(end) { return .None }
+        let word = p.word(end)
+        if !is_numeric(word) && word != "-" && word != "–" { return .None }
+        let label = p.word(end + 1)
+        let name = match unit(label) {
+            .Some(name) if !label.contains("/") => name,
+            _ => match lower_tr(label) { "kişi" | "adet" | "gün" | "yaş" => label.clone(), _ => { continue } },
+        }
+        let body = p.span(i, end)
+        if !body[1..].contains("-") && !body[1..].contains("–") { continue }
+        let said: Option<str> = match range_ends(body) { .Some((a, b)) => .Some("$a ila $b $name"), .None => .None }
+        return .Some(p.settle(i, end + 1, said))
+    }
+    .None
+}
+
+/// Whether `text` is a range of two numbers.
+fn is_range(text: str) -> bool { range_ends(text) is .Some(_) }
+
+/// The two numbers around the only dash in `text` that has a number on both sides.
+priv fn range_ends(text: str) -> Option<(str, str)> {
+    let found: Option<(str, str)> = .None
+    for (at, c) in text.char_indices() {
+        if at == 0 || c != '-' && c != '–' { continue }
+        let a = Number.parse(text[..at].trim().clone(), false) ?? continue
+        let b = Number.parse(text[at + std.text.scalar_len(text.byte(at))..].trim().clone(), false) ?? continue
+        if found is .Some(_) { return .None }
+        found = .Some((a.say(), b.say()))
+    }
+    found
+}
+
+/// Says amounts with a sign or a unit that has no reading as they are written.
+fn Page.odd_amount(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    if word.starts_with("¥") || word.ends_with("¥") {
+        if !p.next_to(i) || !unread_unit(word) || !has_digit(p.word(i + 1)) { return .Some(p.as_written(i, i, .Amount)) }
+    }
+    if !p.next_to(i) { return .None }
+    let next = p.word(i + 1)
+    let sign = match word { "%" | "+" | "-" | "√" | "∛" => true, _ => false }
+    if sign && has_number(next) || unread_unit(word) && has_digit(next) || has_digit(word) && is_amount_tail(next) {
+        .Some(p.as_written(i, i + 1, .Amount))
+    } else {
+        .None
+    }
+}
+
+/// Says a calculation written with spaces, `3 + 4 = 7`, as it is written.
+fn Page.calculation(p: Page, i: u64) -> Option<Found> {
+    if !has_digit(p.word(i)) { return .None }
+    let end = i
+    while p.next_to(end) && p.next_to(end + 1) && is_operator(p.word(end + 1)) && has_digit(p.word(end + 2)) { end += 2 }
+    if end > i { .Some(p.as_written(i, end, .Words)) } else { .None }
+}
+
+/// Reads `3/4` as a division, unless it is part of a longer row of slashes.
+fn Page.division(p: Page, i: u64) -> Found {
+    let word = p.word(i)
+    let part_of_row = p.next_to(i) && is_slash_piece(p.word(i + 1))
+        || i > 0 && p.next_to(i - 1) && p.tokens[i - 1].from >= p.settled && is_slash_piece(p.word(i - 1))
+    let slash = word.find("/") ?? word.len()
+    if !part_of_row && slash < word.len() {
+        let over = word[..slash].clone()
+        let under = word[slash + 1..].clone()
+        if is_short_count(over) && is_short_count(base_of(under)) && read_number(under, .Bare) is .Some(n) && n.plain {
+            return p.found(i, "${read_digits(over)} bölü ${n.said}")
+        }
+    }
+    p.number(i)
+}
+
+/// Whether `text` is a whole number of up to 15 digits without a zero in front.
+priv fn is_short_count(text: str) -> bool { all_digits(text) && text.len() <= 15 && !zero_padded(text) }
+
+priv fn read_digits(text: str) -> str { match Number.parse(text, false) { .Some(n) => n.say(), .None => digits(text) } }
+
+/// Whether `text` could be a piece of a row like `1 / 2/3`.
+priv fn is_slash_piece(text: str) -> bool {
+    if text == "/" { return true }
+    let body = match split_ending(text) { .Some((b, _)) => b, .None => text.clone() }
+    if !body.contains("/") || !has_digit(body) || Date.parse(body) is .Some(_) { return false }
+    for c in body.chars() {
+        match c { '+' | '-' | ',' | '.' | '–' | '/' => {}, _ => { if !is_digit(c) { return false } } }
+    }
+    true
+}
+
+/// Reads a piece with digits in it as a number.
+fn Page.number(p: Page, i: u64) -> Found {
+    let word = p.word(i)
+    for c in word.chars() { if is_number_sign(c) && !is_digit(c) { return p.as_written(i, i, .Words) } }
+    let twice = apostrophe_parts(word).len() == 3
+    if word.ends_with(".") && !word.contains("'") && !word.contains("’") {
+        // The period ends the sentence.
+        if Number.parse(word[..word.len() - 1].clone(), false) is .Some(n) && n.decimals == "" && !n.grouped { return p.loosely(i, "${n.say()}.") }
+        return p.as_written(i, i, .Words)
+    }
+    let n = read_number(word, if twice { .Bare } else { .Grouped }) ?? return p.as_written(i, i, .Words)
+    if n.grouped { p.loosely(i, n.said) } else { p.found(i, n.said) }
+}
+
+/// Reads a multiplication: `3 x 4 m`, `5*3`. One side may be an amount if the others are counts.
+fn Page.product(p: Page, i: u64) -> Option<Found> {
+    let first = p.word(i)
+    if !(is_factor(first) || is_times(first)) || is_address(first) { return .None }
+    let operand = p.number_end(i)
+    if (is_label(first) || is_currency_sign(first_char(first))) && p.has(i + 1) && is_factor(p.word(i + 1)) { operand = p.number_end(i + 1) }
+    if p.has(operand + 1) && (is_label(p.word(operand + 1)) || is_money_tail(p.word(operand + 1))) { operand += 1 }
+    if !(is_times(first) || has_times(first) || has_times(p.word(operand))) {
+        if !p.has(operand + 1) { return .None }
+        let next = p.word(operand + 1)
+        if !is_times(next) && !next.starts_with("*") && !next.starts_with("×") { return .None }
+    }
+    let (end, found, plain, open) = (i, is_times(first) || has_times(first), true, is_times(first) || ends_in_times(first))
+    while p.next_to(end) {
+        let next = p.word(end + 1)
+        if is_operator(next) {
+            found = true
+            plain = plain && is_times(next)
+            open = true
+        } else if is_factor(next) || has_times(next) || open {
+            found = found || has_times(next)
+            open = ends_in_times(next)
+        } else {
+            break
+        }
+        end += 1
+    }
+    if !found { return .None }
+    if !plain { return .Some(p.as_written(i, end, .Words)) }
+    let sides = factors(p.span(i, end))
+    if sides.len() < 2 { return .None }
+    .Some(p.either(i, end, read_factors(sides), .Words))
+}
+
+priv fn is_times(text: str) -> bool { text == "x" || text == "*" || text == "×" }
+
+priv fn has_times(text: str) -> bool { text.contains("*") || text.contains("×") }
+
+priv fn ends_in_times(text: str) -> bool { text.ends_with("*") || text.ends_with("×") }
+
+priv fn is_factor(text: str) -> bool { has_digit(text) || is_label(text) || unread_unit(text) }
+
+/// `text` cut at its multiplication signs. An `x` counts only between spaces.
+priv fn factors(text: str) -> Vec<str> {
+    let marked = " $text ".replace("*", "×").replace(" x ", " × ")
+    [side.trim().clone() for side in marked.split("×")]
+}
+
+priv fn read_factors(sides: Vec<str>) -> Option<str> {
+    let said: Vec<str> = []
+    let (amounts, counts, stop) = (0u64, true, "")
+    for k in 0..sides.len() {
+        let side = sides[k].clone()
+        if k + 1 == sides.len() && side.ends_with(".") && !side.ends_with("..") {
+            side = side[..side.len() - 1].clone()
+            stop = "."
+        }
+        if side == "" || (side.starts_with("+90") || side.starts_with("0")) && read_phone(side, false) is .Some(_) { return .None }
+        let labelled = attached_label(side) is .Some(_)
+        for word in side.split(" ") { labelled = labelled || is_label(word) || is_currency_sign(first_char(word)) }
+        if labelled {
+            said.push(read_operand(side) ?? return .None)
+            amounts += 1
+        } else {
+            let n = read_number(side, .Grouped) ?? return .None
+            counts = counts && n.count
+            said.push(n.said)
+        }
+    }
+    if amounts > 1 || amounts == 1 && !counts { return .None }
+    .Some("${std.text.join(said, " çarpı ")}$stop")
+}
