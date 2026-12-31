@@ -1,0 +1,113 @@
+// Kernel: Planar.run makes twenty-four samples of four channels per step, one FMA register per eight samples.
+// Reference: ema/kernel/toom_tests.blood#ref_conv
+// Test: ema/kernel/planar_tests.blood#Planar.run matches the scalar convolution for every shape the decoder uses
+/// The decoder's narrow convolutions, at 24 and 48 kHz. With eight channels or fewer there is little
+/// to gain from working on channels side by side, so each channel is a run of samples of its own and
+/// the vectors run along time.
+namespace ema
+
+/// Samples a step makes at once.
+const RUN: u64 = 24
+
+/// A convolution whose input and output keep every channel in its own run of samples.
+pub struct Planar {
+    n_in: u64, n_out: u64, taps: u64, dilation: u64,
+    /// `[group of four outputs][input][tap][4]`.
+    w: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+/// Packs a kernel stored `[taps][n_in][n_out]`.
+fn Planar.new(w: [f32], bias: [f32], n_in: u64, n_out: u64, taps: u64, dilation: u64) -> Planar
+    requires w.len() == taps * n_in * n_out && bias.len() == n_out
+{
+    let groups = (n_out + 3) / 4
+    let out: Vec<f32> = Vec.filled(groups * n_in * taps * 4, 0.0)
+    for j in 0..taps {
+        for i in 0..n_in {
+            for o in 0..n_out { out[((o / 4 * n_in + i) * taps + j) * 4 + o % 4] = w[(j * n_in + i) * n_out + o] }
+        }
+    }
+    let b: Vec<f32> = Vec.filled(groups * 4, 0.0)
+    for o in 0..n_out { b[o] = bias[o] }
+    Planar { n_in, n_out, taps, dilation, w: out, bias: b }
+}
+
+/// Samples of input before the first and after the last output that a run needs, together.
+fn Planar.reach(p: Planar) -> u64 { (p.taps - 1) * p.dilation }
+
+/// Convolves the channels of `x`, which start `x_cap` apart with the first tap of the first output,
+/// into the channels of `y`, `y_cap` apart. Work is done in whole steps, so up to 23 samples past
+/// `n` are read and written.
+fn Planar.run(p: Planar, x: [f32], x_cap: u64, n: u64, mut y: [f32], y_cap: u64)
+    requires x_cap >= (n + 23) / 24 * 24 + (p.taps - 1) * p.dilation && y_cap >= (n + 23) / 24 * 24
+        && x.len() >= (p.n_in - 1) * x_cap + (n + 23) / 24 * 24 + (p.taps - 1) * p.dilation
+        && y.len() >= (p.bias.len() - 1) * y_cap + (n + 23) / 24 * 24
+{
+    let size = p.n_in * p.taps * 4
+    for g in 0..p.bias.len() / 4 {
+        let w = p.w.view_of()[g * size..(g + 1) * size]
+        let b = p.bias.view_of()[g * 4..g * 4 + 4]
+        let at: u64 = 0
+        while at < n {
+            step4(w, b, p.taps, p.dilation, x[at..], x_cap, mut y[g * 4 * y_cap + at..], y_cap)
+            at += RUN
+        }
+    }
+}
+
+@inline(never)
+priv fn step4(w: [f32], b: [f32], taps: u64, dilation: u64, x: [f32], x_cap: u64, mut y: [f32], y_cap: u64)
+    requires b.len() == 4 && taps > 0 && taps < 16 && dilation > 0 && dilation < 16 && w.len() < 65536 && x_cap < 16777216 && y_cap < 16777216
+        && y.len() >= y_cap * 3 + 24
+{
+    let (b0, b1) = (std.simd.f32x8.splat(b[0]), std.simd.f32x8.splat(b[1]))
+    let (b2, b3) = (std.simd.f32x8.splat(b[2]), std.simd.f32x8.splat(b[3]))
+    let (p0, p1, p2) = (b0, b0, b0)
+    let (q0, q1, q2) = (b1, b1, b1)
+    let (r0, r1, r2) = (b2, b2, b2)
+    let (s0, s1, s2) = (b3, b3, b3)
+    let window = (taps - 1) * dilation + RUN
+    let k: u64 = 0
+    let from: u64 = 0
+    while k < w.len() {
+        let run = x[from..from + window]
+        let at: u64 = 0
+        while at + 24 <= run.len() && k + 4 <= w.len() {
+            let v0 = std.simd.f32x8.load_slice(run, at)
+            let v1 = std.simd.f32x8.load_slice(run, at + 8)
+            let v2 = std.simd.f32x8.load_slice(run, at + 16)
+            let g0 = std.simd.f32x8.splat(w[k])
+            p0 = std.simd.f32x8.fma(g0, v0, p0)
+            p1 = std.simd.f32x8.fma(g0, v1, p1)
+            p2 = std.simd.f32x8.fma(g0, v2, p2)
+            let g1 = std.simd.f32x8.splat(w[k + 1])
+            q0 = std.simd.f32x8.fma(g1, v0, q0)
+            q1 = std.simd.f32x8.fma(g1, v1, q1)
+            q2 = std.simd.f32x8.fma(g1, v2, q2)
+            let g2 = std.simd.f32x8.splat(w[k + 2])
+            r0 = std.simd.f32x8.fma(g2, v0, r0)
+            r1 = std.simd.f32x8.fma(g2, v1, r1)
+            r2 = std.simd.f32x8.fma(g2, v2, r2)
+            let g3 = std.simd.f32x8.splat(w[k + 3])
+            s0 = std.simd.f32x8.fma(g3, v0, s0)
+            s1 = std.simd.f32x8.fma(g3, v1, s1)
+            s2 = std.simd.f32x8.fma(g3, v2, s2)
+            at += dilation
+            k += 4
+        }
+        from += x_cap
+    }
+    std.simd.f32x8.store_slice(p0, mut y, 0)
+    std.simd.f32x8.store_slice(p1, mut y, 8)
+    std.simd.f32x8.store_slice(p2, mut y, 16)
+    std.simd.f32x8.store_slice(q0, mut y, y_cap)
+    std.simd.f32x8.store_slice(q1, mut y, y_cap + 8)
+    std.simd.f32x8.store_slice(q2, mut y, y_cap + 16)
+    std.simd.f32x8.store_slice(r0, mut y, y_cap * 2)
+    std.simd.f32x8.store_slice(r1, mut y, y_cap * 2 + 8)
+    std.simd.f32x8.store_slice(r2, mut y, y_cap * 2 + 16)
+    std.simd.f32x8.store_slice(s0, mut y, y_cap * 3)
+    std.simd.f32x8.store_slice(s1, mut y, y_cap * 3 + 8)
+    std.simd.f32x8.store_slice(s2, mut y, y_cap * 3 + 16)
+}

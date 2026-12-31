@@ -1,0 +1,22 @@
+namespace ema
+
+test "Planar.run matches the scalar convolution for every shape the decoder uses" {
+    for (n_in, n_out, taps) in [(8u64, 8u64, 3u64), (8, 8, 9), (4, 4, 5), (4, 1, 7), (8, 8, 2)] {
+        for dilation in [1u64, 3, 5] {
+            let w = test_values(taps * n_in * n_out, taps)
+            let bias = test_values(n_out, 3)
+            let p = Planar.new(w, bias, n_in, n_out, taps, dilation)
+            for n in [1u64, 24, 61] {
+                // The same numbers twice: row by row for the reference, channel by channel here.
+                let rows = (n + 23) / 24 * 24 + p.reach()
+                let x = test_values(rows * n_in, n)
+                let runs: Vec<f32> = [x[(i % rows) * n_in + i / rows] for i in 0..rows * n_in]
+                let y: Vec<f32> = Vec.filled(p.bias.len() * 72, 0.0)
+                p.run(runs, rows, n, mut y, 72)
+                let want = ref_conv(w, bias, n_in, n_out, taps, dilation, x, 1.0, n)
+                let got: Vec<f32> = [y[(i % n_out) * 72 + i / n_out] for i in 0..n * n_out]
+                assert largest_gap(got, want) < 0.000005
+            }
+        }
+    }
+}
