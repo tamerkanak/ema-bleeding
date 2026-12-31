@@ -1,0 +1,142 @@
+/// The text stage: letters to one feature row per letter, and how many frames each letter lasts.
+namespace ema
+
+/// Width of the acoustic model.
+pub const D: u64 = 224
+priv const TEXT_BLOCKS: u64 = 4
+priv const TEXT_TAPS: u64 = 7
+priv const DUR_HIDDEN: u64 = 256
+
+/// The two learned rows of a layer normalization.
+struct Affine { gain: Vec<f32>, shift: Vec<f32> }
+
+/// A ConvNeXt block: a depthwise convolution over time, then a two-layer network per letter.
+struct TextBlock { taps: Vec<f32>, bias: Vec<f32>, norm: Affine, up: Packed, down: Packed, gamma: Vec<f32> }
+
+/// Letters to features.
+pub struct TextEncoder { emb: Vec<f32>, blocks: Vec<TextBlock>, norm: Affine }
+
+/// Features to durations.
+pub struct Duration { first: Packed, first_norm: Affine, second: Packed, second_norm: Affine, out: Packed }
+
+fn Packed.load(mut w: Weights, name: str, n_in: u64, n_out: u64) -> Packed
+    needs { std.sys.Fs } fails { std.sys.IoError, BadWeights }
+{
+    let kernel = w.read("$name.weight", [n_in, n_out])?
+    let bias = if w.has("$name.bias") { w.read("$name.bias", [n_out])? } else { [] }
+    Packed.new(kernel, bias, n_in, n_out)
+}
+
+/// A convolution over time, packed as one product over `taps` neighbouring rows.
+fn Packed.load_conv(mut w: Weights, name: str, taps: u64, n_in: u64, n_out: u64) -> Packed
+    needs { std.sys.Fs } fails { std.sys.IoError, BadWeights }
+{
+    let kernel = w.read("$name.weight", [taps, n_in, n_out])?
+    let bias = w.read("$name.bias", [n_out])?
+    Packed.new(kernel, bias, taps * n_in, n_out)
+}
+
+fn Affine.load(mut w: Weights, name: str, n: u64) -> Affine needs { std.sys.Fs } fails { std.sys.IoError, BadWeights } {
+    Affine { gain: w.read("$name.weight", [n])?, shift: w.read("$name.bias", [n])? }
+}
+
+fn TextEncoder.load(mut w: Weights, letters: u64) -> TextEncoder needs { std.sys.Fs } fails { std.sys.IoError, BadWeights } {
+    let blocks: Vec<TextBlock> = []
+    for i in 0..TEXT_BLOCKS {
+        blocks.push(TextBlock {
+            taps: w.read("text.conv.$i.dw.weight", [TEXT_TAPS, D])?,
+            bias: w.read("text.conv.$i.dw.bias", [D])?,
+            norm: Affine.load(mut w, "text.conv.$i.norm", D)?,
+            up: Packed.load(mut w, "text.conv.$i.pw1", D, 2 * D)?,
+            down: Packed.load(mut w, "text.conv.$i.pw2", 2 * D, D)?,
+            gamma: w.read("text.conv.$i.gamma", [D])?,
+        })
+    }
+    TextEncoder { emb: w.read("text.emb.weight", [letters, D])?, blocks, norm: Affine.load(mut w, "text.norm", D)? }
+}
+
+/// One feature row of width [[D]] for every letter id.
+pub fn TextEncoder.run(m: TextEncoder, ids: [u64]) -> Vec<f32> {
+    let n = ids.len()
+    let x: Vec<f32> = Vec.with_capacity(n * D)
+    for id in ids { x.append_copy(m.emb.slice(id * D, (id + 1) * D)) }
+    let y: Vec<f32> = Vec.filled(n * D, 0.0)
+    let wide: Vec<f32> = Vec.filled(n * 2 * D, 0.0)
+    let row: Vec<f32> = Vec.filled(D, 0.0)
+    for b in m.blocks {
+        for t in 0..n {
+            depthwise(b, x, t, mut row)
+            layer_norm(row, b.norm.gain, b.norm.shift, 0.00001, mut y.items.slice_mut(t * D, (t + 1) * D))
+        }
+        b.up.apply(y, D, n, mut wide, 2 * D)
+        gelu(mut wide)
+        b.down.apply(wide, 2 * D, n, mut y, D)
+        for t in 0..n {
+            add_scaled(y.view_of()[t * D..(t + 1) * D], b.gamma, mut x.items.slice_mut(t * D, (t + 1) * D))
+        }
+    }
+    for t in 0..n {
+        layer_norm(x.view_of()[t * D..(t + 1) * D], m.norm.gain, m.norm.shift, 0.00001, mut y.items.slice_mut(t * D, (t + 1) * D))
+    }
+    y
+}
+
+/// Row `t` of a depthwise convolution over the rows of `x`; rows outside `x` count as zero.
+priv fn depthwise(b: TextBlock, x: [f32], t: u64, mut out: [f32]) requires out.len() == D {
+    std.slice.copy_from(mut out, b.bias)
+    for j in 0..TEXT_TAPS {
+        let at = t + j
+        if at >= TEXT_TAPS / 2 && at - TEXT_TAPS / 2 < x.len() / D {
+            let from = (at - TEXT_TAPS / 2) * D
+            add_scaled(x[from..from + D], b.taps.view_of()[j * D..(j + 1) * D], mut out)
+        }
+    }
+}
+
+fn Duration.load(mut w: Weights) -> Duration needs { std.sys.Fs } fails { std.sys.IoError, BadWeights } {
+    Duration {
+        first: Packed.load_conv(mut w, "chardur.net.0", 3, D, DUR_HIDDEN)?,
+        first_norm: Affine.load(mut w, "chardur.net.2", DUR_HIDDEN)?,
+        second: Packed.load_conv(mut w, "chardur.net.4", 3, DUR_HIDDEN, DUR_HIDDEN)?,
+        second_norm: Affine.load(mut w, "chardur.net.6", DUR_HIDDEN)?,
+        out: Packed.load(mut w, "chardur.out", DUR_HIDDEN, 1)?,
+    }
+}
+
+/// Frames per letter for the feature rows `h`.
+pub fn Duration.run(m: Duration, h: [f32]) -> Vec<f32> {
+    let n = h.len() / D
+    let x: Vec<f32> = Vec.filled((n + 2) * D, 0.0)
+    std.slice.copy_from(mut x.items.slice_mut(D, (n + 1) * D), h)
+    // One zero row on each side, so both convolutions read zeros past the ends.
+    let y: Vec<f32> = Vec.filled((n + 2) * DUR_HIDDEN, 0.0)
+    m.first.apply(x, D, n, mut y.items.slice_mut(DUR_HIDDEN, (n + 1) * DUR_HIDDEN), DUR_HIDDEN)
+    activate(mut y.items.slice_mut(DUR_HIDDEN, (n + 1) * DUR_HIDDEN), m.first_norm)
+    let z: Vec<f32> = Vec.filled(n * DUR_HIDDEN, 0.0)
+    m.second.apply(y, DUR_HIDDEN, n, mut z, DUR_HIDDEN)
+    activate(mut z, m.second_norm)
+    let logs: Vec<f32> = Vec.filled(n * PANEL, 0.0)
+    m.out.apply(z, DUR_HIDDEN, n, mut logs, PANEL)
+    [std.f32.max(std.f32.expm1(std.f32.min(logs[t * PANEL], 6.0)), 0.001) for t in 0..n]
+}
+
+/// SiLU, then a group normalization whose one group is the whole of `x`.
+priv fn activate(mut x: [f32], norm: Affine) requires x.len() % DUR_HIDDEN == 0 && x.len() > 0 {
+    silu(mut x)
+    let rows = x.len() / DUR_HIDDEN
+    // Row sums are short enough for single precision; adding them up is not.
+    let sum: f64 = 0.0
+    for t in 0..rows { sum = sum + moments(x[t * DUR_HIDDEN..(t + 1) * DUR_HIDDEN]).0.to_f64() }
+    let mean = sum / rows.to_f64()
+    let sq: f64 = 0.0
+    for t in 0..rows {
+        let (m, v) = moments(x[t * DUR_HIDDEN..(t + 1) * DUR_HIDDEN])
+        sq = sq + v.to_f64() + (m.to_f64() - mean) * (m.to_f64() - mean)
+    }
+    let scale = (1.0 / std.f64.sqrt(sq / rows.to_f64() + 0.00001)).to_f32()
+    let row: Vec<f32> = Vec.filled(DUR_HIDDEN, 0.0)
+    for t in 0..rows {
+        scale_shift(x[t * DUR_HIDDEN..(t + 1) * DUR_HIDDEN], mean.to_f32(), scale, norm.gain, norm.shift, mut row)
+        std.slice.copy_from(mut x[t * DUR_HIDDEN..(t + 1) * DUR_HIDDEN], row)
+    }
+}
