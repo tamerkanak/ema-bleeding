@@ -1,0 +1,160 @@
+/// Compares every stage with what the official package computed for the same sentence and seed.
+///
+/// These tests need two files, named by the environment variables `EMA_WEIGHTS` (from
+/// `tools/convert.py`) and `EMA_REFERENCE` (from `tools/reference.py`). Without them they are skipped.
+namespace ema
+
+/// How far `got` is from `want`, as a signal-to-noise ratio in decibels.
+fn snr_db(got: [f32], want: [f32]) -> f64 {
+    assert got.len() == want.len()
+    let signal: f64 = 0.0
+    let noise: f64 = 0.0
+    for i in 0..want.len() {
+        let (g, w) = (got[i].to_f64(), want[i].to_f64())
+        signal = signal + w * w
+        noise = noise + (g - w) * (g - w)
+    }
+    10.0 * std.f64.log10(signal / std.f64.max(noise, 0.000000000000000001))
+}
+
+/// The two files, or a skipped test when a variable is not set.
+fn parity_files() -> (str, str) needs { std.sys.Env, std.test.Asserts } {
+    let weights = std.sys.Env.var("EMA_WEIGHTS") ?? ""
+    let reference = std.sys.Env.var("EMA_REFERENCE") ?? ""
+    if weights == "" || reference == "" { std.test.skip("EMA_WEIGHTS and EMA_REFERENCE are not set") }
+    (weights, reference)
+}
+
+fn whole(xs: [f32]) -> Vec<u64> { [x.to_u64() for x in xs] }
+
+test "the text stage matches the official package" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let (weights, reference) = parity_files()
+        let w = Weights.open(weights)?
+        defer Weights.close(move w)
+        let r = Weights.open(reference)?
+        defer Weights.close(move r)
+        let encoder = TextEncoder.load(mut w, 49)?
+        let duration = Duration.load(mut w)?
+        let i: u64 = 0
+        while r.has("$i.ids") {
+            let n = r.shape("$i.ids")?[0]
+            let h = encoder.run(whole(r.read("$i.ids", [n])?))
+            let h_db = snr_db(h, r.read("$i.h", [n, D])?)
+            let dur_db = snr_db(duration.run(h), r.read("$i.dur", [n])?)
+            std.sys.Stdio.eprintln("piece $i: features $h_db dB, durations $dur_db dB")
+            assert h_db > 110.0 && dur_db > 100.0
+            i += 1
+        }
+        assert i > 0
+    }
+}
+
+/// The word structure of a reference piece: letter id 2 is the space.
+fn words_of(ids: [f32]) -> Words { Words.new([x == 2.0 for x in ids]) }
+
+test "the timeline and the aligner match the official package" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let (weights, reference) = parity_files()
+        let w = Weights.open(weights)?
+        defer Weights.close(move w)
+        let r = Weights.open(reference)?
+        defer Weights.close(move r)
+        let aligner = Aligner.load(mut w)?
+        let i: u64 = 0
+        while r.has("$i.ids") {
+            let n = r.shape("$i.ids")?[0]
+            let t = r.shape("$i.fw")?[0]
+            let words = words_of(r.read("$i.ids", [n])?)
+            let dur = r.read("$i.dur", [n])?
+            let frames = Timeline.new(words, dur)
+            assert frames.word == whole(r.read("$i.fw", [t])?)
+            assert frames.place == r.read("$i.fp", [t])?
+            let cond = aligner.run(r.read("$i.h", [n, D])?, dur, words, frames)
+            let db = snr_db(cond, r.read("$i.cond", [t, D])?)
+            std.sys.Stdio.eprintln("piece $i: $t frames, conditioning $db dB")
+            assert db > 110.0
+            i += 1
+        }
+        assert i > 0
+    }
+}
+
+test "the sampler matches the official package" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let (weights, reference) = parity_files()
+        let w = Weights.open(weights)?
+        defer Weights.close(move w)
+        let r = Weights.open(reference)?
+        defer Weights.close(move r)
+        let sampler = Sampler.load(mut w, [0.0, 0.25, 0.5, 0.75])?
+        let i: u64 = 0
+        while r.has("$i.ids") {
+            let t = r.shape("$i.fw")?[0]
+            let start = r.read("$i.noise", [4, t, LATENT])?
+            assert start == noise(0, 4 * t * LATENT)
+            let cond = r.read("$i.cond", [t, D])?
+            let began = std.perf.now_ns()
+            let latents = sampler.run(cond, start)
+            let ms = (std.perf.now_ns() - began).to_f64() / 1000000.0
+            let db = snr_db(latents, r.read("$i.latents", [t, LATENT])?)
+            std.sys.Stdio.eprintln("piece $i: $t frames, latents $db dB, $ms ms")
+            assert db > 90.0
+            i += 1
+        }
+        assert i > 0
+    }
+}
+
+test "the decoder matches the official package" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let (weights, reference) = parity_files()
+        let w = Weights.open(weights)?
+        defer Weights.close(move w)
+        let r = Weights.open(reference)?
+        defer Weights.close(move r)
+        let decoder = Decoder.load(mut w)?
+        let state = DecoderState.new()
+        let i: u64 = 0
+        while r.has("$i.ids") {
+            let t = r.shape("$i.fw")?[0]
+            let z = r.read("$i.latents", [t, LATENT])?
+            let want = r.read("$i.audio", [t * HOP])?
+            let got: Vec<f32> = Vec.filled(t * HOP, 0.0)
+            let began = std.perf.now_ns()
+            decoder.run(mut state, z, 0, t, mut got)
+            let ms = (std.perf.now_ns() - began).to_f64() / 1000000.0
+            let db = snr_db(got, want)
+            std.sys.Stdio.eprintln("piece $i: $t frames, audio $db dB, $ms ms")
+            assert db > 90.0
+            i += 1
+        }
+        assert i > 0
+    }
+}
+
+test "decoding a piece in parts gives the samples of decoding it whole" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let (weights, reference) = parity_files()
+        let w = Weights.open(weights)?
+        defer Weights.close(move w)
+        let r = Weights.open(reference)?
+        defer Weights.close(move r)
+        let decoder = Decoder.load(mut w)?
+        let state = DecoderState.new()
+        let t = r.shape("0.fw")?[0]
+        let z = r.read("0.latents", [t, LATENT])?
+        let want: Vec<f32> = Vec.filled(t * HOP, 0.0)
+        decoder.run(mut state, z, 0, t, mut want)
+        for size in [1u64, 7, 20] {
+            let got: Vec<f32> = Vec.filled(t * HOP, 0.0)
+            let from: u64 = 0
+            while from < t {
+                let to = std.num.min(from + size, t)
+                decoder.run(mut state, z, from, to, mut got.items.slice_mut(from * HOP, to * HOP))
+                from = to
+            }
+            assert snr_db(got, want) > 110.0
+        }
+    }
+}
