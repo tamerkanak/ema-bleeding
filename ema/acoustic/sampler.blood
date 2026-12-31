@@ -1,0 +1,263 @@
+/// The sound stage: a small diffusion transformer turns noise into 64 latents per frame in four steps.
+///
+/// The frames are cut into strips and the attention heads are kept apart, so every parallel section
+/// hands each thread something only it writes. Which thread does what never changes a result.
+namespace ema
+
+/// Latents per frame.
+pub const LATENT: u64 = 64
+priv const BLOCKS: u64 = 6
+priv const ATTN_HEADS: u64 = 8
+priv const ATTN_DIM: u64 = 28
+priv const QKV: u64 = 672
+priv const HIDDEN: u64 = 597
+priv const HIDDEN_ROW: u64 = 608
+priv const HEAD_ROW: u64 = 32
+/// Frames a strip holds at most: its hidden layer then still fits a 256 KB cache.
+priv const STRIP: u64 = 48
+
+struct Block { qkv: Packed, proj: Packed, gate: Packed, value: Packed, down: Packed }
+
+/// What one block does at one time step: `gain` and `shift` for each normalization, and the weight of
+/// each residual.
+struct Mod { gain: Vec<f32>, shift: Vec<f32>, keep: Vec<f32>, gain2: Vec<f32>, shift2: Vec<f32>, keep2: Vec<f32> }
+
+/// Noise and conditioning to latents.
+pub struct Sampler {
+    times: Vec<f32>,
+    input: Packed,
+    blocks: Vec<Block>,
+    /// One per step and block.
+    mods: Vec<Mod>,
+    /// The last normalization, one per step.
+    last: Vec<Affine>,
+    output: Packed,
+}
+
+fn Sampler.load(mut w: Weights, move times: Vec<f32>) -> Sampler needs { std.sys.Fs } fails { std.sys.IoError, BadWeights } {
+    let blocks: Vec<Block> = []
+    let offsets: Vec<Vec<f32>> = []
+    for b in 0..BLOCKS {
+        blocks.push(Block {
+            qkv: Packed.load(mut w, "blocks.$b.attn.qkv", D, QKV)?,
+            proj: Packed.load(mut w, "blocks.$b.attn.proj", D, D)?,
+            gate: Packed.load(mut w, "blocks.$b.ff.w1", D, HIDDEN)?,
+            value: Packed.load(mut w, "blocks.$b.ff.w3", D, HIDDEN)?,
+            down: Packed.load(mut w, "blocks.$b.ff.w2", HIDDEN, D)?,
+        })
+        offsets.push(w.read("blocks.$b.ada_offset", [6, D])?)
+    }
+    // The time steps are fixed, so everything that depends on them alone is worked out here, once.
+    let first = Packed.load(mut w, "t_embed.mlp.0", 256, D)?
+    let second = Packed.load(mut w, "t_embed.mlp.2", D, D)?
+    let shared = Packed.load(mut w, "ada_shared.1", D, 6 * D)?
+    let closing = Packed.load(mut w, "ada_out.1", D, 2 * D)?
+    let mods: Vec<Mod> = []
+    let last: Vec<Affine> = []
+    for t in times {
+        let wave: Vec<f32> = Vec.filled(256, 0.0)
+        for i in 0..128 {
+            let a = t * 1000.0 * std.f32.exp(-9.210340371976184 * i.to_f32() / 128.0)
+            wave[i] = std.f32.cos(a)
+            wave[128 + i] = std.f32.sin(a)
+        }
+        let hidden: Vec<f32> = Vec.filled(D, 0.0)
+        first.apply(wave, 256, 1, mut hidden, D)
+        silu(mut hidden)
+        let c: Vec<f32> = Vec.filled(D, 0.0)
+        second.apply(hidden, D, 1, mut c, D)
+        silu(mut c)
+        let base: Vec<f32> = Vec.filled(6 * D, 0.0)
+        shared.apply(c, D, 1, mut base, 6 * D)
+        for own in offsets {
+            mods.push(Mod {
+                shift: mod_row(base, own, 0, 0.0), gain: mod_row(base, own, 1, 1.0), keep: mod_row(base, own, 2, 0.0),
+                shift2: mod_row(base, own, 3, 0.0), gain2: mod_row(base, own, 4, 1.0), keep2: mod_row(base, own, 5, 0.0),
+            })
+        }
+        let ends: Vec<f32> = Vec.filled(2 * D, 0.0)
+        closing.apply(c, D, 1, mut ends, 2 * D)
+        last.push(Affine { shift: ends.slice(0, D), gain: [1.0 + ends[D + i] for i in 0..D] })
+    }
+    Sampler {
+        times, blocks, mods, last,
+        input: Packed.load(mut w, "in_proj", LATENT, D)?, output: Packed.load(mut w, "out_proj", D, LATENT)?,
+    }
+}
+
+/// Row `k` of a block's modulation: the shared part, the block's own offset, and `plus`.
+priv fn mod_row(shared: [f32], own: [f32], k: u64, plus: f32) -> Vec<f32> {
+    [shared[k * D + i] + own[k * D + i] + plus for i in 0..D]
+}
+
+/// A run of neighbouring frames and the room to work on them.
+struct Strip {
+    from: u64, rows: u64,
+    latent: Vec<f32>, x: Vec<f32>, norm: Vec<f32>, wide: Vec<f32>, other: Vec<f32>,
+}
+
+/// One attention head over all frames.
+struct Head { query: Vec<f32>, key: Vec<f32>, value: Vec<f32>, score: Vec<f32>, out: Vec<f32> }
+
+/// The latents, `[frames][64]`, for one conditioning row per frame. `noise` holds one `[frames][64]`
+/// draw per step.
+pub fn Sampler.run(m: Sampler, cond: [f32], noise: [f32]) -> Vec<f32> needs { std.tasks.Tasks }
+    requires cond.len() % D == 0 && cond.len() > 0 && noise.len() == cond.len() / D * LATENT * m.times.len()
+{
+    let t = cond.len() / D
+    let strips = cut(t, std.tasks.Tasks.width())
+    let heads: Vec<Head> = [Head.new(t) for _ in 0..ATTN_HEADS]
+    let turns = Rope.new([i.to_f32() for i in 0..t], ATTN_DIM)
+    std.tasks.par_for_chunks_mut(mut strips, 1) { _, mut some =>
+        for s in mut some {
+            let own = noise[s.from * LATENT..(s.from + s.rows) * LATENT]
+            std.slice.copy_from(mut s.latent, own)
+            m.enter(mut s, cond, 0)
+        }
+    }
+    for step in 0..m.times.len() {
+        for b in 0..BLOCKS {
+            std.tasks.par_for_chunks_mut(mut heads, 1) { h, mut some => for e in mut some { e.attend(h, strips, turns) } }
+            std.tasks.par_for_chunks_mut(mut strips, 1) { _, mut some =>
+                for s in mut some {
+                    m.leave(mut s, heads, step, b)
+                    if b + 1 < BLOCKS {
+                        m.ask(mut s, step, b + 1)
+                    } else {
+                        m.advance(mut s, noise, t, step)
+                        if step + 1 < m.times.len() { m.enter(mut s, cond, step + 1) }
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(t * LATENT)
+    for s in strips { out.append_copy(s.latent) }
+    out
+}
+
+/// Cuts `t` frames into strips, enough for every thread to have one.
+priv fn cut(t: u64, threads: u64) -> Vec<Strip> {
+    let size = std.num.clamp((t / std.num.max(threads, 1) + 6) / 6 * 6, 6, STRIP)
+    let strips: Vec<Strip> = []
+    let from: u64 = 0
+    while from < t {
+        // A last strip of a few frames joins the one before it.
+        let rows = if t - from < size + 6 { t - from } else { size }
+        strips.push(Strip {
+            from, rows,
+            latent: Vec.filled(rows * LATENT, 0.0), x: Vec.filled(rows * D, 0.0), norm: Vec.filled(rows * D, 0.0),
+            wide: Vec.filled(rows * QKV, 0.0), other: Vec.filled(rows * HIDDEN_ROW, 0.0),
+        })
+        from += rows
+    }
+    strips
+}
+
+/// Starts a step: latents and conditioning in, and the first block's questions out.
+priv fn Sampler.enter(m: Sampler, mut s: Strip, cond: [f32], step: u64) {
+    m.input.apply(s.latent, LATENT, s.rows, mut s.x, D)
+    let own = cond[s.from * D..(s.from + s.rows) * D]
+    axpy(1.0, own, mut s.x)
+    m.ask(mut s, step, 0)
+}
+
+/// Queries, keys and values of block `b`, side by side in `wide`.
+priv fn Sampler.ask(m: Sampler, mut s: Strip, step: u64, b: u64) {
+    let mod = m.mods[step * BLOCKS + b]
+    for r in 0..s.rows {
+        let (from, to) = (r * D, (r + 1) * D)
+        layer_norm(s.x.view_of()[from..to], mod.gain, mod.shift, 0.000001, mut s.norm.items.slice_mut(from, to))
+    }
+    m.blocks[b].qkv.apply(s.norm, D, s.rows, mut s.wide, QKV)
+}
+
+/// Finishes block `b`: the heads' answers and the feed-forward network join the residual.
+priv fn Sampler.leave(m: Sampler, mut s: Strip, heads: [Head], step: u64, b: u64) {
+    let mod = m.mods[step * BLOCKS + b]
+    let block = m.blocks[b]
+    for r in 0..s.rows {
+        for h in 0..ATTN_HEADS {
+            let from = (s.from + r) * HEAD_ROW
+            let at = r * D + h * ATTN_DIM
+            std.slice.copy_from(mut s.norm.items.slice_mut(at, at + ATTN_DIM), heads[h].out.view_of()[from..from + ATTN_DIM])
+        }
+    }
+    block.proj.apply(s.norm, D, s.rows, mut s.wide, D)
+    for r in 0..s.rows {
+        let (from, to) = (r * D, (r + 1) * D)
+        add_scaled(s.wide.view_of()[from..to], mod.keep, mut s.x.items.slice_mut(from, to))
+        layer_norm(s.x.view_of()[from..to], mod.gain2, mod.shift2, 0.000001, mut s.norm.items.slice_mut(from, to))
+    }
+    block.gate.apply(s.norm, D, s.rows, mut s.wide, HIDDEN_ROW)
+    block.value.apply(s.norm, D, s.rows, mut s.other, HIDDEN_ROW)
+    let hidden = s.rows * HIDDEN_ROW
+    swiglu(mut s.wide.items.slice_mut(0, hidden), s.other.view_of()[0..hidden])
+    block.down.apply(s.wide, HIDDEN_ROW, s.rows, mut s.norm, D)
+    for r in 0..s.rows {
+        let (from, to) = (r * D, (r + 1) * D)
+        add_scaled(s.norm.view_of()[from..to], mod.keep2, mut s.x.items.slice_mut(from, to))
+    }
+}
+
+/// Ends a step: follows the predicted direction to the end, then goes back to the next step's time
+/// with fresh noise.
+priv fn Sampler.advance(m: Sampler, mut s: Strip, noise: [f32], t: u64, step: u64) {
+    let end = m.last[step]
+    for r in 0..s.rows {
+        let (from, to) = (r * D, (r + 1) * D)
+        layer_norm(s.x.view_of()[from..to], end.gain, end.shift, 0.000001, mut s.norm.items.slice_mut(from, to))
+    }
+    m.output.apply(s.norm, D, s.rows, mut s.wide, LATENT)
+    let left = 1.0 - m.times[step]
+    let n = s.rows * LATENT
+    if step + 1 == m.times.len() {
+        for i in 0..n { s.latent[i] = s.latent[i] + left * s.wide[i] }
+    } else {
+        let next = m.times[step + 1]
+        let fresh = noise[((step + 1) * t + s.from) * LATENT..((step + 1) * t + s.from + s.rows) * LATENT]
+        for i in 0..n { s.latent[i] = (1.0 - next) * fresh[i] + next * (s.latent[i] + left * s.wide[i]) }
+    }
+}
+
+priv fn Head.new(t: u64) -> Head {
+    let wide = padded(t)
+    Head {
+        query: Vec.filled(t * ATTN_DIM, 0.0), key: Vec.filled(wide * ATTN_DIM, 0.0), value: Vec.filled(t * HEAD_ROW, 0.0),
+        score: Vec.filled(6 * wide, 0.0), out: Vec.filled(t * HEAD_ROW, 0.0),
+    }
+}
+
+/// Scaled dot-product attention of head `h`, whose questions, keys and values lie in the strips.
+priv fn Head.attend(mut e: Head, h: u64, strips: [Strip], turns: Rope) {
+    let row: Vec<f32> = Vec.filled(ATTN_DIM, 0.0)
+    let t = e.out.len() / HEAD_ROW
+    for s in strips {
+        for r in 0..s.rows {
+            let p = s.from + r
+            let at = r * QKV + h * ATTN_DIM
+            turns.turn(p, s.wide.view_of()[at..at + ATTN_DIM], mut e.query.items.slice_mut(p * ATTN_DIM, (p + 1) * ATTN_DIM))
+            turns.turn(p, s.wide.view_of()[at + D..at + D + ATTN_DIM], mut row)
+            // Keys and values become the "weights" of a product, packed like any other matrix.
+            let panel = p / PANEL * PANEL * ATTN_DIM + p % PANEL
+            for i in 0..ATTN_DIM { e.key[panel + i * PANEL] = row[i] }
+            let v = s.wide.view_of()[at + 2 * D..at + 2 * D + ATTN_DIM]
+            std.slice.copy_from(mut e.value.items.slice_mut(p * PANEL, (p + 1) * PANEL), v[0..PANEL])
+            std.slice.copy_from(mut e.value.items.slice_mut((t + p) * PANEL, (t + p + 1) * PANEL), v[PANEL..])
+        }
+    }
+    let wide = padded(t)
+    let zeros: Vec<f32> = Vec.filled(std.num.max(wide, HEAD_ROW), 0.0)
+    let scale = 1.0 / std.f32.sqrt(ATTN_DIM.to_f32())
+    let from: u64 = 0
+    while from < t {
+        let rows = std.num.min(t - from, 6)
+        matmul(e.key, zeros.view_of()[0..wide], ATTN_DIM, e.query.view_of()[from * ATTN_DIM..], ATTN_DIM, rows, mut e.score, wide)
+        for r in 0..rows { softmax(mut e.score.items.slice_mut(r * wide, (r + 1) * wide), t, scale) }
+        matmul(
+            e.value, zeros.view_of()[0..HEAD_ROW], t, e.score, wide, rows,
+            mut e.out.items.slice_mut(from * HEAD_ROW, (from + rows) * HEAD_ROW), HEAD_ROW,
+        )
+        from += rows
+    }
+}
