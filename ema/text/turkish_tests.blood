@@ -1,0 +1,49 @@
+namespace ema
+
+/// `said` with the case ending written as `suffix`, or "refused".
+fn ended(said: str, suffix: str) -> str { with_suffix(said, suffix, true) ?? "refused" }
+
+test "endings follow the last vowel and the last sound" {
+    assert ended("beş", "ten") == "beşten"
+    assert ended("beş", "den") == "refused"
+    assert ended("altı", "ya") == "altıya"
+    assert ended("dört", "ü") == "dördü"
+    assert ended("dört", "te") == "dörtte"
+    assert ended("yirmi altı", "daki") == "yirmi altıdaki"
+    assert ended("yirmi altı", "dakidir") == "yirmi altıdakidir"
+    assert ended("kırk", "ımızdan") == "kırkımızdan"
+    assert ended("saat", "tir") == "saattir"
+}
+
+test "ordinals and derived words" {
+    assert ordinal("dört") == "dördüncü"
+    assert ordinal("iki") == "ikinci"
+    assert ordinal("yüz") == "yüzüncü"
+    assert lik_letters(stem_of("on")) == "luk"
+}
+
+test "numbers in words" {
+    assert cardinal(0) == "sıfır"
+    assert cardinal(1000) == "bin"
+    assert cardinal(2026) == "iki bin yirmi altı"
+    assert cardinal(1001100) == "bir milyon bin yüz"
+    assert cardinal(LIMIT - 1).starts_with("dokuz yüz doksan dokuz katrilyon")
+    assert digits("+90 05") == "artı dokuz sıfır sıfır beş"
+}
+
+fn in_words(text: str) -> str { match Number.parse(text, false) { .Some(n) => n.say(), .None => "refused" } }
+
+test "numbers as written" {
+    assert in_words("-1.234,050") == "eksi bin iki yüz otuz dört virgül sıfır beş sıfır"
+    assert in_words("999.999.999.999.999.999").starts_with("dokuz")
+    for bad in ["", "-", "00", "01", "001.000", "1.23", "12.3456", "1..234", "1,2345678900", "1,", "1,2,3", "1e3", "1000000000000000000"] {
+        assert in_words(bad) == "refused"
+    }
+    assert Number.parse("1 234,50", true) is .Some(_)
+    assert Number.parse("0 234", true) is .None
+}
+
+test "Roman numerals in their usual spelling" {
+    for (text, value) in [("IV", 4u64), ("XIX", 19), ("MCMXCIX", 1999), ("III", 3)] { assert roman(text) == .Some(value) }
+    for bad in ["", "IIII", "VX", "IC", "VV"] { assert roman(bad) is .None }
+}

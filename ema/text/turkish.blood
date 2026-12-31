@@ -1,0 +1,287 @@
+/// How Turkish words take their endings.
+///
+/// The vowels of an ending follow the last vowel of the word, and its first consonant follows the last
+/// sound. Both can be read off the spelling, apart from a handful of words listed in [[stem_of]].
+namespace ema
+
+/// Which vowels an ending takes.
+@derive(Copy, Eq) enum Harmony { BackFlat, FrontFlat, BackRound, FrontRound }
+
+/// What a word ends in, as far as an ending cares.
+@derive(Copy, Eq) enum Close {
+    Vowel, Voiced, Voiceless,
+    /// A voiceless stop that turns voiced before a vowel: `dört`, `dördü`.
+    Softens,
+    /// A possessive ending, which puts an `n` before a case: `lirası`, `lirasını`.
+    Owned,
+}
+
+/// The part of a word that shapes its endings.
+@derive(Copy, Eq) struct Stem { harmony: Harmony, close: Close }
+
+/// The five cases an ending may carry.
+@derive(Copy, Eq) enum Case { Accusative, Dative, Locative, Ablative, Genitive }
+
+priv const CASES: [Case; 5] = [.Accusative, .Dative, .Locative, .Ablative, .Genitive]
+
+/// An ending: plural, then possession, then case, then `-ki`, then `-dir`, each at most once.
+@derive(Copy, Eq) struct Tail {
+    plural: bool,
+    /// The owner: 0 for none, 1 to 6 for `ben` to `onlar`.
+    owner: u64,
+    case: Option<Case>, ki: bool, dir: bool,
+}
+
+/// No ending at all.
+const BARE: Tail = Tail { plural: false, owner: 0, case: .None, ki: false, dir: false }
+
+/// The stem of the last word of `text`.
+fn stem_of(text: str) -> Stem {
+    let space = text.rfind(" ") ?? text.len()
+    let word = if space == text.len() { text[0..] } else { text[space + 1..] }
+    let harmony: Harmony = .FrontFlat
+    let last: std.text.Char = ' '
+    for c in word.chars() {
+        match c {
+            'a' | 'ı' => { harmony = .BackFlat },
+            'e' | 'i' => { harmony = .FrontFlat },
+            'o' | 'u' => { harmony = .BackRound },
+            'ö' | 'ü' => { harmony = .FrontRound },
+            _ => {},
+        }
+        last = c
+    }
+    let close: Close = match last {
+        'a' | 'ı' | 'e' | 'i' | 'o' | 'u' | 'ö' | 'ü' => .Vowel,
+        'f' | 's' | 't' | 'k' | 'ç' | 'ş' | 'h' | 'p' => .Voiceless,
+        _ => .Voiced,
+    }
+    match word {
+        "saat" => Stem { harmony: .FrontFlat, close },
+        "dört" | "metreküp" => Stem { harmony, close: .Softens },
+        "lirası" | "vergisi" => Stem { harmony, close: .Owned },
+        _ => Stem { harmony, close },
+    }
+}
+
+priv fn Stem.high(s: Stem) -> str {
+    match s.harmony { .BackFlat => "ı", .FrontFlat => "i", .BackRound => "u", .FrontRound => "ü" }
+}
+
+priv fn Stem.low(s: Stem) -> str { if s.back() { "a" } else { "e" } }
+
+priv fn Stem.back(s: Stem) -> bool { s.harmony == .BackFlat || s.harmony == .BackRound }
+
+priv fn Stem.open(s: Stem) -> bool { s.close == .Vowel || s.close == .Owned }
+
+priv fn Stem.stop(s: Stem) -> str { if s.close == .Voiceless || s.close == .Softens { "t" } else { "d" } }
+
+/// The stem after an ending with a low vowel, or after `lar`.
+priv fn Stem.flat(s: Stem, close: Close) -> Stem { Stem { harmony: if s.back() { .BackFlat } else { .FrontFlat }, close } }
+
+/// Adds `case` to `out`, the letters that follow a word with stem `s`. Returns the new stem.
+priv fn put_case(s: Stem, case: Case, mut out: str) -> Stem {
+    let (high, low) = (s.high(), s.low())
+    match case {
+        .Accusative => {
+            out.push(if s.close == .Owned { "n" } else if s.close == .Vowel { "y" } else { "" })
+            out.push(high)
+            Stem { harmony: s.harmony, close: .Vowel }
+        },
+        .Dative => {
+            out.push(if s.close == .Owned { "n" } else if s.close == .Vowel { "y" } else { "" })
+            out.push(low)
+            s.flat(.Vowel)
+        },
+        .Locative | .Ablative => {
+            if s.close == .Owned { out.push("n") }
+            out.push(s.stop())
+            out.push(low)
+            if case == .Ablative { out.push("n") }
+            s.flat(if case == .Ablative { .Voiced } else { .Vowel })
+        },
+        .Genitive => {
+            if s.open() { out.push("n") }
+            out.push(high)
+            out.push("n")
+            Stem { harmony: s.harmony, close: .Voiced }
+        },
+    }
+}
+
+/// Adds the plural and the owner to `out`. Returns the new stem and whether the letters begin with the
+/// vowel of an owner.
+priv fn put_owner(word: Stem, plural: bool, owner: u64, mut out: str) -> (Stem, bool) {
+    let s = word
+    if plural {
+        out.push("l")
+        out.push(s.low())
+        out.push("r")
+        s = s.flat(.Voiced)
+    }
+    if owner == 0 { return (s, false) }
+    let (open, high) = (s.open(), s.high())
+    if owner == 6 {
+        // `onların` shares its `lar` with the plural.
+        let f = s.flat(.Owned)
+        if !plural {
+            out.push("l")
+            out.push(s.low())
+            out.push("r")
+        }
+        out.push(f.high())
+        return (f, false)
+    }
+    if owner == 3 {
+        if open { out.push("s") }
+        out.push(high)
+        return (Stem { harmony: s.harmony, close: .Owned }, !open)
+    }
+    if !open { out.push(high) }
+    out.push(if owner == 1 || owner == 4 { "m" } else { "n" })
+    if owner > 3 {
+        out.push(high)
+        out.push("z")
+    }
+    (Stem { harmony: s.harmony, close: .Voiced }, !open)
+}
+
+/// Adds the ending to `said`, which ends in a word with stem `s`.
+fn Tail.put(t: Tail, s: Stem, mut said: str) {
+    let out = ""
+    let (after, owner_vowel) = put_owner(s, t.plural, t.owner, mut out)
+    let case_vowel = match t.case { .Some(.Accusative) | .Some(.Dative) | .Some(.Genitive) => true, _ => false }
+    if s.close == .Softens && !t.plural && (if t.owner > 0 { owner_vowel } else { case_vowel }) { soften_last(mut said) }
+    if t.case is .Some(case) { after = put_case(after, case, mut out) }
+    if t.ki {
+        out.push("ki")
+        after = Stem { harmony: .FrontFlat, close: .Vowel }
+    }
+    if t.dir {
+        out.push(after.stop())
+        out.push(after.high())
+        out.push("r")
+    }
+    said.push(out)
+}
+
+/// `dört` to `dörd`, `metreküp` to `metreküb`.
+priv fn soften_last(mut said: str) {
+    let to = if said.ends_with("p") { "b" } else { "d" }
+    let kept = said[0..said.len() - 1].clone()
+    said = kept
+    said.push(to)
+}
+
+/// The case whose letters after a word with stem `s` are exactly `suffix`.
+fn case_of(s: Stem, suffix: str) -> Option<Case> {
+    for case in CASES {
+        let letters = ""
+        let _ = put_case(s, case, mut letters)
+        if letters == suffix { return .Some(case) }
+    }
+    .None
+}
+
+/// Every ending whose letters after a word with stem `s` are exactly `suffix`. `-ki` and `-dir` count
+/// only when `long` is set.
+priv fn tails(s: Stem, suffix: str, long: bool) -> Vec<Tail> {
+    let found: Vec<Tail> = []
+    for plural in [false, true] {
+        for owner in 0..7 {
+            let head = ""
+            let (owned, _) = put_owner(s, plural, owner, mut head)
+            if !suffix.starts_with(head) { continue }
+            for c in 0..6 {
+                let case: Option<Case> = if c == 0 { .None } else { .Some(CASES[c - 1]) }
+                let body = head.clone()
+                let after = if case is .Some(k) { put_case(owned, k, mut body) } else { owned }
+                if !suffix.starts_with(body) { continue }
+                for ki in [false, true] {
+                    if ki && !(long && case is .Some(.Locative)) { continue }
+                    for dir in [false, true] {
+                        if dir && !long { continue }
+                        let t = Tail { plural, owner, case, ki, dir }
+                        if t == BARE { continue }
+                        let whole = body.clone()
+                        if ki { whole.push("ki") }
+                        if dir {
+                            let end = if ki { Stem { harmony: .FrontFlat, close: .Vowel } } else { after }
+                            whole.push(end.stop())
+                            whole.push(end.high())
+                            whole.push("r")
+                        }
+                        if whole == suffix { found.push(t) }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Reads the written ending `suffix` of a word heard with stem `heard`, and says it with `say`. A
+/// plain case wins over anything longer; other endings count only when all their readings sound the
+/// same. A wrong ending is refused, not repaired.
+fn read_tail(heard: Stem, suffix: str, long: bool, say: |Tail| -> str) -> Option<str> {
+    if case_of(heard, suffix) is .Some(case) {
+        let t = BARE
+        t.case = .Some(case)
+        return .Some(say(t))
+    }
+    let said: Option<str> = .None
+    for t in tails(heard, suffix, long) {
+        let one = say(t)
+        if said is .Some(other) && other != one { return .None }
+        said = .Some(one)
+    }
+    said
+}
+
+/// `said` with the ending `suffix`, which must fit the last word.
+fn with_suffix(said: str, suffix: str, long: bool) -> Option<str> {
+    let s = stem_of(said)
+    read_tail(s, suffix, long, |t| {
+        let out = said.clone()
+        t.put(s, mut out)
+        out
+    })
+}
+
+/// The ending `suffix` of a date whose last written number has stem `s`: a case, `-ki` or `-dir`.
+fn date_tail(s: Stem, suffix: str) -> Option<Tail> {
+    let found: Option<Tail> = .None
+    for t in tails(s, suffix, true) { if !t.plural && t.owner == 0 { found = .Some(t) } }
+    found
+}
+
+/// The letters that make a number an ordinal: `üç` to `üçüncü`.
+fn ordinal_letters(s: Stem) -> str {
+    let high = s.high()
+    if s.open() { "nc$high" } else { "${high}nc$high" }
+}
+
+/// `bir` to `birinci`.
+fn ordinal(said: str) -> str {
+    let s = stem_of(said)
+    let out = said.clone()
+    if s.close == .Softens { soften_last(mut out) }
+    out.push(ordinal_letters(s))
+    out
+}
+
+/// The letters of the ending `-lik` after a word with stem `s`.
+fn lik_letters(s: Stem) -> str { "l${s.high()}k" }
+
+/// Lower case the Turkish way: `I` to `ı` and `İ` to `i`.
+fn lower_tr(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        match c {
+            'I' => out.push("ı"),
+            'İ' => out.push("i"),
+            _ => out.push_char(std.text.lower_char(std.text.Char(c))),
+        }
+    }
+    out
+}

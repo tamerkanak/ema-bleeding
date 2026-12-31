@@ -1,0 +1,126 @@
+/// Numbers: reading the ways they are written, and saying them.
+namespace ema
+
+priv const ONES: [str; 10] = ["sıfır", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz"]
+priv const TENS: [str; 10] = ["", "on", "yirmi", "otuz", "kırk", "elli", "altmış", "yetmiş", "seksen", "doksan"]
+priv const SCALES: [str; 6] = ["", "bin", "milyon", "milyar", "trilyon", "katrilyon"]
+/// Whole parts stay below this.
+priv const LIMIT: u64 = 1000000000000000000
+
+/// A written number.
+struct Number { sign: str, whole: u64, decimals: str, grouped: bool }
+
+fn is_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+/// Whether `text` is one or more digits.
+fn all_digits(text: str) -> bool {
+    for c in text.chars() { if !is_digit(c) { return false } }
+    text.len() > 0
+}
+
+fn has_digit(text: str) -> bool {
+    for c in text.chars() { if is_digit(c) { return true } }
+    false
+}
+
+/// Whether `text` is a string of digits with a zero in front, which makes it a code and not a value.
+fn zero_padded(text: str) -> bool { text.len() > 1 && text.starts_with("0") && all_digits(text) }
+
+/// Reads `-1.234,05`: an optional sign, dots between groups of three, and a comma before up to nine
+/// decimals. In `money`, spaces may stand between the groups too.
+fn Number.parse(text: str, money: bool) -> Option<Number> {
+    let sign = if text.starts_with("-") { "eksi " } else if text.starts_with("+") { "artı " } else { "" }
+    let body = text[if sign == "" { 0 } else { 1 }..].clone()
+    let parts = body.split(",")
+    if parts.len() > 2 { return .None }
+    let decimals = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if parts.len() == 2 && (!all_digits(decimals) || decimals.len() > 9) { return .None }
+    let mark = if !money { "." } else if parts[0].contains(" ") { " " } else if parts[0].contains("\u{a0}") { "\u{a0}" } else if parts[0].contains("\u{202f}") { "\u{202f}" } else { "." }
+    let groups = parts[0].split(mark)
+    let whole: u64 = 0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if !all_digits(g) { return .None }
+        if i > 0 && g.len() != 3 { return .None }
+        if i == 0 && (g.starts_with("0") && (g.len() > 1 || mark != ".") || groups.len() > 1 && g.len() > 3) { return .None }
+        if g.len() > 18 { return .None }
+        for c in g.chars() {
+            whole = whole * 10 + (c - 48).to_u64()
+            if whole >= LIMIT { return .None }
+        }
+    }
+    .Some(Number { sign: sign.clone(), whole, decimals, grouped: groups.len() > 1 })
+}
+
+/// Whether the number is a plain count: whole and not negative.
+fn Number.is_count(n: Number) -> bool { n.sign != "eksi " && n.decimals == "" }
+
+/// `kırk iki`.
+fn cardinal(value: u64) -> str {
+    if value == 0 { return "sıfır" }
+    let words: Vec<str> = []
+    let unit: u64 = LIMIT / 1000
+    for step in 0..6 {
+        let scale = 5 - step
+        let group = value / unit % 1000
+        unit = std.num.max(unit / 1000, 1)
+        if group == 0 { continue }
+        // A thousand is `bin`, not `bir bin`.
+        if scale != 1 || group != 1 {
+            if group >= 200 { words.push(ONES[group / 100].clone()) }
+            if group >= 100 { words.push("yüz") }
+            if group % 100 >= 10 { words.push(TENS[group % 100 / 10].clone()) }
+            if group % 10 > 0 { words.push(ONES[group % 10].clone()) }
+        }
+        if scale > 0 { words.push(SCALES[scale].clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+/// The name of the digit `d`.
+fn digit_name(d: u32) -> str { ONES[d.to_u64() % 10].clone() }
+
+/// Every digit of `text` by its name, and `+` as `artı`. Other signs are passed over.
+fn digits(text: str) -> str {
+    let words: Vec<str> = []
+    for c in text.chars() {
+        if c == '+' { words.push("artı") } else if is_digit(c) { words.push(ONES[(c - 48).to_u64()].clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+/// The number in words, decimals one by one: `eksi on iki virgül sıfır beş`.
+fn Number.say(n: Number) -> str {
+    let out = "${n.sign}${cardinal(n.whole)}"
+    if n.decimals != "" {
+        out.push(" virgül ")
+        out.push(digits(n.decimals))
+    }
+    out
+}
+
+/// The hundredths a decimal part of up to two digits stands for.
+fn hundredths(decimals: str) -> Option<u64> {
+    if decimals.len() > 2 { return .None }
+    let value: u64 = 0
+    for c in decimals.chars() { value = value * 10 + (c - 48).to_u64() }
+    .Some(if decimals.len() == 1 { value * 10 } else { value })
+}
+
+/// The value of a Roman numeral written the usual way, up to 3999.
+fn roman(text: str) -> Option<u64> {
+    let left = text.clone()
+    let value: u64 = 0
+    for (n, s) in [
+        (1000u64, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ] {
+        let times: u64 = 0
+        while left.starts_with(s) && times < (if s.len() == 1 && s != "V" && s != "L" && s != "D" { 3 } else { 1 }) {
+            left = left[s.len()..].clone()
+            value += n
+            times += 1
+        }
+    }
+    if left == "" && value > 0 { .Some(value) } else { .None }
+}
