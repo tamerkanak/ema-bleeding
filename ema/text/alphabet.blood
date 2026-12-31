@@ -1,0 +1,110 @@
+/// The way from any written text to the letters the model reads.
+namespace ema
+
+/// The characters the model reads, in the order of their numbers. Two numbers come before them: one for
+/// padding and one for any other character.
+const LETTERS: str = " !\"%&'(),-./:;?abcdefghijklmnopqrstuvwxyzçöüğış"
+priv const FIRST_LETTER: u64 = 2
+priv const OTHER: u64 = 1
+
+/// How many numbers there are.
+fn letter_count() -> u64 { std.text.char_count(LETTERS) + FIRST_LETTER }
+
+/// The number of the character `c`.
+priv fn letter_id(c: u32) -> Option<u64> {
+    let id = FIRST_LETTER
+    for l in LETTERS.chars() {
+        if l == c { return .Some(id) }
+        id += 1
+    }
+    .None
+}
+
+/// The numbers of the characters of `text`.
+fn letter_ids(text: str) -> Vec<u64> { [letter_id(c) ?? OTHER for c in text.chars()] }
+
+/// The longest text that is normalized at once, in bytes.
+priv const BLOCK: u64 = 8192
+
+/// Turns written Turkish into what the model reads: numbers and signs in words, lower case, and only the
+/// characters it knows. A text that is already in that form comes back unchanged.
+pub fn spoken(text: str) -> str {
+    let words = compose(text).split(" ")
+    let out: Vec<str> = []
+    let block = ""
+    for word in words {
+        if word == "" { continue }
+        if block != "" && block.len() + word.len() + 2 > BLOCK {
+            out.push(normalize(block))
+            block = ""
+        }
+        if block != "" { block.push(" ") }
+        block.push(word)
+    }
+    if block != "" { out.push(normalize(block)) }
+    spell(std.text.join(out, " "))
+}
+
+/// `text` with every kind of space as a plain one, without control characters, and with accents joined to
+/// their letters.
+priv fn compose(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let last: std.text.Char = ' '
+    for c in text.chars() {
+        let plain: std.text.Char = if is_space(c) || std.text.is_term_hazard(c) { ' ' } else { std.text.Char(c) }
+        if std.text.compose(last, plain) is .Some(joined) {
+            let kept = out[..out.char_start_before(out.len())].clone()
+            out = kept
+            last = joined
+        } else {
+            last = plain
+        }
+        out.push_char(last)
+    }
+    out
+}
+
+/// `text` in the letters of the model: Turkish lower case, plain quotes and dashes, letters of other
+/// alphabets without their accents. Anything else becomes a space.
+priv fn spell(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in lower_tr(text).chars() {
+        let plain = match c {
+            '’' | '‘' | 'ʼ' | '´' | '`' => "'",
+            '“' | '”' | '„' | '«' | '»' => "\"",
+            '–' | '—' | '−' => "-",
+            '…' => "...",
+            _ => base_letter(c),
+        }
+        let known = plain != ""
+        for l in plain.chars() { known = known && letter_id(l) is .Some(_) }
+        if known && plain != " " { out.push(plain) } else if !out.ends_with(" ") { out.push(" ") }
+    }
+    out.trim().clone()
+}
+
+/// `c` without its accents, unless it is a Turkish letter. Letters in a special form, like `ﬁ` and `Ａ`,
+/// come back in their plain one.
+priv fn base_letter(c: u32) -> str {
+    let left = std.text.Char(c)
+    match c {
+        'ç' | 'ğ' | 'ı' | 'ö' | 'ş' | 'ü' => {},
+        'ª' => { left = std.text.Char('a') },
+        'º' => { left = std.text.Char('o') },
+        'ſ' => { left = std.text.Char('s') },
+        'ﬀ' => { return "ff" },
+        'ﬁ' => { return "fi" },
+        'ﬂ' => { return "fl" },
+        'ĳ' => { return "ij" },
+        _ => {
+            if c >= 0xFF41 && c <= 0xFF5A { left = std.text.Char(c - 0xFF41 + 97) }
+            // The mathematical alphabets repeat both cases of the 26 letters.
+            if c >= 0x1D400 && c < 0x1D6A4 { left = std.text.Char((c - 0x1D400) % 26 + 97) }
+            while std.text.decompose(left) is .Some(parts) {
+                left = match parts { .Pair(base, _) => base, .Single(one) => one }
+            }
+        },
+    }
+    if std.text.combining_class(left) > 0 { return "" }
+    std.text.from_scalar(left)
+}

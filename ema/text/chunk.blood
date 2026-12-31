@@ -1,0 +1,75 @@
+/// Cuts a text into pieces the model reads in one go.
+///
+/// The model was trained on up to ten seconds of speech. Shorter texts stay whole; longer ones are cut at
+/// the last sentence end that fits, or else at a clause, or else between two words.
+namespace ema
+
+/// How many letters a second of speech holds, and the longest piece in letters.
+priv const LETTERS_PER_SECOND: f64 = 18.0
+priv const SECONDS: f64 = 10.0
+priv const MOST_LETTERS: f64 = 250.0
+
+/// The silence after a sentence and after any other cut, in seconds.
+priv const SENTENCE_PAUSE: f64 = 0.25
+priv const CLAUSE_PAUSE: f64 = 0.12
+
+/// A text for one pass of the model, and the silence after it in seconds.
+pub struct Piece { pub text: str, pub pause: f64 }
+
+/// The pieces of `text`, which must be in the letters of the model, for speech at `speed`.
+fn pieces(text: str, speed: f64) -> Vec<Piece> {
+    let limit = std.num.min(MOST_LETTERS, LETTERS_PER_SECOND * SECONDS * speed).to_u64()
+    let out: Vec<Piece> = []
+    let rest = text.trim().clone()
+    while rest != "" {
+        let (cut, pause) = find_cut(rest, limit)
+        let piece = rest[..cut].trim().clone()
+        let left = rest[cut..].trim().clone()
+        rest = left
+        if has_letter(piece) { out.push(Piece { text: finish(piece), pause }) }
+    }
+    if out.len() > 0 { out[out.len() - 1].pause = 0.0 }
+    out
+}
+
+/// Where to cut `text` so that at most `limit` characters come before the cut, and the silence there.
+priv fn find_cut(text: str, limit: u64) -> (u64, f64) {
+    // The cuts so far after a sentence, a clause and a word.
+    let (sentence, clause, word, end, count) = (0u64, 0u64, 0u64, text.len(), 0u64)
+    // Whether the last characters end a sentence: a mark, and then nothing but quotes and brackets.
+    let ends = false
+    let last: std.text.Char = ' '
+    for (at, c) in text.char_indices() {
+        if count == limit { end = at }
+        if c == ' ' && at > 0 && count <= limit {
+            if ends { sentence = at }
+            if last == ',' || last == ';' || last == ':' { clause = at }
+            if last != ' ' { word = at }
+        }
+        if count == limit + 1 { return if sentence > 0 { (sentence, SENTENCE_PAUSE) } else if clause > 0 { (clause, CLAUSE_PAUSE) } else if word > 0 { (word, CLAUSE_PAUSE) } else { (end, 0.0) } }
+        ends = c == '.' || c == '!' || c == '?' || ends && (c == '"' || c == '\'' || c == ')')
+        last = std.text.Char(c)
+        count += 1
+    }
+    if count <= limit { return (text.len(), 0.0) }
+    if sentence > 0 { (sentence, SENTENCE_PAUSE) } else if clause > 0 { (clause, CLAUSE_PAUSE) } else if word > 0 { (word, CLAUSE_PAUSE) } else { (end, 0.0) }
+}
+
+priv fn has_letter(text: str) -> bool {
+    for c in text.chars() { if is_letter(c) { return true } }
+    false
+}
+
+/// Ends `piece` the way the model was trained, with the end of a sentence.
+priv fn finish(piece: str) -> str {
+    let body = piece[..trimmed(piece, "\"')")]
+    if body.ends_with(".") || body.ends_with("!") || body.ends_with("?") { return piece.clone() }
+    "${piece[..trimmed(piece, ",;:- ")]}."
+}
+
+/// The length of `text` without the characters of `marks` at its end.
+priv fn trimmed(text: str, marks: str) -> u64 {
+    let end = text.len()
+    while end > 0 && marks.contains(text[text.char_start_before(end)..end]) { end = text.char_start_before(end) }
+    end
+}

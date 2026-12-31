@@ -1,0 +1,196 @@
+namespace ema
+
+/// Checks readings. The expected ones are what the official front end gives.
+priv fn reads(cases: [(str, str)]) {
+    for (written, said) in cases { assert spoken(written) == said }
+}
+
+test "numbers with endings" {
+    reads([
+        ("2026'daki", "iki bin yirmi altıdaki"),
+        ("-5,25 ve +3", "eksi beş virgül iki beş ve artı üç"),
+        ("1.234.567 kişi", "bir milyon iki yüz otuz dört bin beş yüz altmış yedi kişi"),
+        ("10-15 kişi", "on ila on beş kişi"),
+        ("3'ün 4'e", "üçün dörde"),
+        ("0042", "sıfır sıfır dört iki"),
+        ("1/4 oranında", "bir bölü dört oranında"),
+        ("5 x 4", "beş çarpı dört"),
+        ("12 / 3 = 4", "on iki eğik çizgi üç eşittir dört"),
+        ("2-1 bitti", "iki tire bir bitti"),
+        ("5'inci kez", "beşinci kez"),
+        ("3., 4. ve 5. sıra", "üç., dört. ve beşinci sıra"),
+        ("%20'si", "yüzde yirmisi"),
+        ("%12,5'lik", "yüzde on iki virgül beşlik"),
+        ("%5-10", "yüzde beş tire on"),
+        ("yüzde 50", "yüzde elli"),
+        ("1.5 milyon", "bir nokta beş milyon"),
+    ])
+}
+
+test "Roman numerals and ordinals" {
+    reads([
+        ("II. Dünya Savaşı'ndan sonra", "ikinci dünya savaşı'ndan sonra"),
+        ("XX. yüzyılda", "yirminci yüzyılda"),
+        ("3. katta", "üçüncü katta"),
+        ("21. yüzyılın 5. yılı", "yirmi birinci yüzyılın beş. yılı"),
+        ("IV. Murat", "ı ve nokta murat"),
+        ("V. bölüm", "beşinci bölüm"),
+    ])
+}
+
+test "money" {
+    reads([
+        ("25 TL'ye", "yirmi beş türk lirasına"),
+        ("1.250,50 TL", "bin iki yüz elli türk lirası elli kuruş"),
+        ("₺99,90'dan", "doksan dokuz türk lirası doksan kuruştan"),
+        ("$$25'ı", "yirmi beş doları"),
+        ("10-15 €", "on tire on beş avro işareti"),
+        ("5 milyon TL", "beş milyon türk lirası"),
+        ("100 USD", "yüz dolar"),
+        ("12 x 833,25 TL", "on iki çarpı sekiz yüz otuz üç türk lirası yirmi beş kuruş"),
+        ("2450.75 TL.", "iki bin dört yüz elli türk lirası yetmiş beş kuruş."),
+        ("15 TL 50 kuruş", "on beş türk lirası elli kuruş"),
+    ])
+}
+
+test "units" {
+    reads([
+        ("5 kg un", "beş kilogram un"),
+        ("5kg'lık", "beş kilogramlık"),
+        ("90 km/sa", "doksan kilometre saat"),
+        ("25 °C'de", "yirmi beş derece santigrat kesme de"),
+        ("3,5 m²", "üç virgül beş metrekare"),
+        ("16 GB", "on altı gigabayt"),
+        ("2x3 m", "iki x üç metre"),
+        ("10 dk", "on dakika"),
+        ("1.500 kcal", "bin beş yüz kcal"),
+    ])
+}
+
+test "dates and times" {
+    reads([
+        ("12.05.2026 tarihinde", "on iki mayıs iki bin yirmi altı tarihinde"),
+        ("12.05.2026'da", "on iki mayıs iki bin yirmi altıda"),
+        ("5 Ocak'ta", "beş ocak'ta"),
+        ("tarih 03/04/2026", "tarih üç nisan iki bin yirmi altı"),
+        ("14/03/2026", "on dört eğik çizgi sıfır üç eğik çizgi iki bin yirmi altı"),
+        ("2026-05-12", "on iki mayıs iki bin yirmi altı"),
+        ("saat 14.30'da", "saat on dört otuzda"),
+        ("09:05'te", "dokuz sıfır beşte"),
+        ("14.30-16.00", "on dört otuz ila on altı"),
+        ("saat:09:30", "saat:dokuz otuz"),
+        ("23:59:59", "yirmi üç iki nokta elli dokuz iki nokta elli dokuz"),
+        ("1-5 Mart", "bir tire beş mart"),
+    ])
+}
+
+test "telephone numbers, codes and accounts" {
+    reads([
+        ("0532 123 45 67", "sıfır beş yüz otuz iki yüz yirmi üç kırk beş altmış yedi"),
+        ("0532 123 45 67.", "sıfır beş yüz otuz iki yüz yirmi üç kırk beş altmış yedi."),
+        ("+90 532 123 45 67", "artı doksan beş yüz otuz iki yüz yirmi üç kırk beş altmış yedi"),
+        ("0532 123 45 67'den", "sıfır beş üç iki bir iki üç dört beş altı yedi kesme de e ne"),
+        ("telefon: 532 123 45 67 hattı", "telefon: beş yüz otuz iki yüz yirmi üç kırk beş altmış yedi hattı"),
+        ("444 0 123", "dört yüz kırk dört sıfır yüz yirmi üç"),
+        ("Başvuru numaranız 20261114.", "başvuru numaranız iki sıfır iki altı bir bir bir dört."),
+        ("doğrulama kodu: 483920", "doğrulama kodu: dört sekiz üç dokuz iki sıfır"),
+        ("TR33 0006 1005 1978 6457 8413 26", "te re üç üç, sıfır sıfır sıfır altı, bir sıfır sıfır beş, bir dokuz yedi sekiz, altı dört beş yedi, sekiz dört bir üç, iki altı"),
+        ("TR34 0006 1005 1978 6457 8413 26", "te re üç dört sıfır sıfır sıfır altı bir sıfır sıfır beş bir dokuz yedi sekiz altı dört beş yedi sekiz dört bir üç iki altı"),
+        ("AB12", "a be bir iki"),
+        ("F-16'lar", "fe tire bir altı kesme le a re"),
+        ("v2.5", "ve iki nokta beş"),
+    ])
+}
+
+test "web addresses" {
+    reads([
+        ("info@example.com.tr", "info et example nokta com nokta te re"),
+        ("https://ornek.com/sayfa?id=5", "ha te te pe es iki nokta eğik çizgi eğik çizgi ornek nokta kom eğik çizgi sayfa soru işareti id eşittir beş"),
+        ("www.ornek.com", "çift ve çift ve çift ve nokta ornek nokta kom"),
+        ("web sitesi ornek.com", "web sitesi o re ne e ke nokta ce o me"),
+        ("ornek.com", "o re ne e ke nokta ce o me"),
+        ("#Süper2026", "hashtag süper iki sıfır iki altı"),
+    ])
+}
+
+test "postal addresses" {
+    reads([
+        ("Atatürk Mah. Cumhuriyet Cad. No:12/4 Kat:3 Daire:7 Kadıköy/İstanbul.", "atatürk mahallesi cumhuriyet caddesi numara on iki bölü dört kat üç daire yedi kadıköy, istanbul."),
+        ("adres: Barbaros Mah. 5. Sok. No: 12/4", "adres: barbaros mahallesi beşinci sokak bina numarası on iki, daire numarası dört"),
+        ("Bağdat Cd. No:5 03450 Kadıköy", "bağdat caddesi numara beş posta kodu sıfır üç dört beş sıfır kadıköy"),
+        ("posta kodu 34710", "posta kodu üç dört yedi bir sıfır"),
+        ("No:5 kaldı", "ne o iki nokta beş kaldı"),
+    ])
+}
+
+test "abbreviations and names" {
+    reads([
+        ("Dr. Ayşe", "doktor ayşe"),
+        ("elma, armut vb.", "elma, armut ve benzeri"),
+        ("TBMM'de", "te be me mede"),
+        ("SGK'ya ve SGK'ye", "se ge kaya ve se ge keye"),
+        ("KDV'den", "katma değer vergisinden"),
+        ("CHP,AKP", "ce he pe,a ke pe"),
+        ("Claude'a sor", "kloda sor"),
+        ("Hugging Face'te", "haging feyste"),
+        ("Visual Studio Code: hazır", "vijuıl stüdyo kod: hazır"),
+        ("EMA Lightning", "ema laytning"),
+        ("GitHub Copilot'un", "ge i te he u be ce o pe i le o te kesme u ne"),
+        ("S dalgası", "se dalgası"),
+        ("“V”", "\"ve\""),
+        ("bkz. s. 5", "bkz. s. beş"),
+    ])
+}
+
+test "symbols and letters" {
+    reads([
+        ("çay & kahve", "çay ve kahve"),
+        ("5 > 3", "beş büyüktür işareti üç"),
+        ("½ ekmek", "unikod u artı sıfır sıfır be de ekmek"),
+        ("Çok iyi 👍", "çok iyi unikod u artı bir fe dört dört de"),
+        ("a_b", "a alt çizgi b"),
+        ("ISPARTA'da IĞDIR, İzmir", "ısparta'da ığdır, izmir"),
+        ("“Tamam” dedi…", "\"tamam\" dedi..."),
+        ("café – Ångström", "cafe - angström"),
+        ("Privet мир", "privet"),
+        ("(3) [4]", "(üç) dört"),
+        ("‘25 TL’", "'yirmi beş türk lirası'"),
+    ])
+}
+/// Two readings are better than the official ones, which spell these signs because of the punctuation
+/// around them.
+test "readings that differ from the official front end on purpose" {
+    reads([
+        ("telefon: 532 123 45 67.", "telefon: beş yüz otuz iki yüz yirmi üç kırk beş altmış yedi."),
+        ("\"info@example.com\" yazın", "\"info et example nokta kom\" yazın"),
+        ("s\u{327}eker", "şeker"),
+    ])
+}
+
+test "text that needs no reading stays as it is" {
+    for text in ["", "merhaba dünya!", "nasılsın? iyiyim, teşekkürler.", "ağaç, çiğdem ve ığdır"] { assert spoken(text) == text }
+    assert spoken("  \t\u{202e}Merhaba\n\ndünya  ") == "merhaba dünya"
+    assert spoken("\u{0}") == ""
+}
+
+test "a long text is cut at sentence ends" {
+    let sentence = "bu cümle tam olarak kırk dokuz harften oluşuyordur."
+    assert sentence.char_count() == 51
+    let long = std.text.join([sentence.clone() for _ in 0..5], " ")
+    let cut = pieces(long, 1.0)
+    assert cut.len() == 2
+    assert cut[0].text == std.text.join([sentence.clone() for _ in 0..3], " ")
+    assert cut[0].pause == 0.25 && cut[1].pause == 0.0
+    // Slower speech fits fewer letters into a pass.
+    assert pieces(long, 0.5).len() == 5
+}
+
+test "a piece ends like a sentence" {
+    assert pieces("merhaba", 1.0)[0].text == "merhaba."
+    assert pieces("merhaba, ", 1.0)[0].text == "merhaba."
+    assert pieces("\"merhaba!\"", 1.0)[0].text == "\"merhaba!\""
+    assert pieces("... - ?", 1.0).len() == 0
+    let word = std.text.join(["ş" for _ in 0..200], "")
+    let cut = pieces(word, 1.0)
+    assert cut.len() == 2 && cut[1].text == "şşşşşşşşşşşşşşşşşşşş."
+}

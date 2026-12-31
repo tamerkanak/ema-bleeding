@@ -1,0 +1,127 @@
+/// Writes numbers, dates, money, codes, abbreviations and symbols as the words that are said for them.
+///
+/// The rules are those of normalizer-tr with its fallback policy: what has no certain reading is said the
+/// way it is written, and nothing is left out.
+namespace ema
+
+/// Reads piece `i` with the first reader that knows it. The order is part of the rules.
+priv fn Page.read(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    if p.product(i) is .Some(f) { return .Some(f) }
+    if p.address(i) is .Some(f) { return .Some(f) }
+    if p.name(i) is .Some(f) { return .Some(f) }
+    if p.short_word(i) is .Some(f) { return .Some(f) }
+    if p.domain(i) is .Some(f) { return .Some(f) }
+    if p.clock_range(i) is .Some(f) { return .Some(f) }
+    if !is_date(word) {
+        if p.iban(i) is .Some(f) { return .Some(f) }
+        if p.phone(i) is .Some(f) { return .Some(f) }
+        if p.code(i) is .Some(f) { return .Some(f) }
+    }
+    if p.percent(i) is .Some(f) { return .Some(f) }
+    if p.numeral(i) is .Some(f) { return .Some(f) }
+    if p.amount(i) is .Some(f) { return .Some(f) }
+    if p.digit_row(i) is .Some(end) { return .Some(p.as_written(i, end, .Spelled)) }
+    if p.calculation(i) is .Some(f) { return .Some(f) }
+    if p.odd_amount(i) is .Some(f) { return .Some(f) }
+    if is_code(word) { return .Some(p.as_written(i, i, .Spelled)) }
+    if !has_number(word) { return if word.starts_with("%") { .Some(p.number(i)) } else { p.letter(i) } }
+    if !(word.contains(":") || word.contains(".") || word.contains("-") || word.contains("/")) { return .Some(p.number(i)) }
+    .Some(p.moment(i) ?? p.division(i))
+}
+
+priv fn is_date(word: str) -> bool {
+    let (base, _) = split_ending(word) ?? return false
+    Date.parse(base) is .Some(_)
+}
+
+/// `text`, whose words are separated by single spaces, as it is said.
+fn normalize(text: str) -> str {
+    let p = Page { text: text.clone(), tokens: scan(text), visible: 0, settled: 0 }
+    let places = addresses(text)
+    let out = std.text.with_capacity(text.len() * 2)
+    let (i, done, place) = (0u64, 0u64, 0u64)
+    while i < p.tokens.len() {
+        let from = p.tokens[i].from
+        while place < places.len() && places[place].from < from { place += 1 }
+        let here = place < places.len() && places[place].from == from
+        let ahead = if here { place + 1 } else { place }
+        p.visible = if ahead < places.len() { p.piece_at(i + 1, places[ahead].from) } else { p.tokens.len() }
+        let found = if here {
+            Option<Found>.Some(Found { next: p.piece_at(i + 1, places[place].to), to: places[place].to, said: places[place].said.clone(), literal: places[place].literal })
+        } else {
+            p.read(i)
+        }
+        if found is .Some(f) {
+            say_signs_between(text, done, from, mut out)
+            if f.literal { say_apart(text, from, f.to, f.said, mut out) } else {
+                out.push(f.said)
+                p.settled = f.to
+            }
+            done = f.to
+            i = f.next
+        } else {
+            i += 1
+        }
+    }
+    say_signs_between(text, done, text.len(), mut out)
+    out
+}
+
+/// The first piece from `i` on that starts at byte `at` or later.
+priv fn Page.piece_at(p: Page, i: u64, at: u64) -> u64 {
+    let k = i
+    while k < p.tokens.len() && p.tokens[k].from < at { k += 1 }
+    k
+}
+
+/// Adds `said` for bytes `from..to` of `text`, with a space where a letter or a digit comes next to it.
+priv fn say_apart(text: str, from: u64, to: u64, said: str, mut out: str) {
+    if from > 0 && has_word_char(text[text.prev_grapheme(from)..from]) { out.push(" ") }
+    out.push(said)
+    if to < text.len() && has_word_char(text[to..text.next_grapheme(to)]) { out.push(" ") }
+}
+
+priv fn has_word_char(text: str) -> bool {
+    for c in text.chars() { if is_word_char(c) { return true } }
+    false
+}
+
+/// Copies bytes `from..to` of `text`, which no reader took, and says the symbols among them by name.
+priv fn say_signs_between(text: str, from: u64, to: u64, mut out: str) {
+    let (at, open) = (from, to)
+    while at < to {
+        let next = text.next_grapheme(at)
+        let face = is_face(text[at..to])
+        if face { next = at + 2 }
+        let in_word = at > 0 && is_letter(last_char(text[..at])) || next < text.len() && is_letter(first_char(text[next..]))
+        if face || is_unread(text[at..next], in_word) {
+            if open == to { open = at }
+        } else {
+            if open < to { say_apart(text, open, at, literal(text[open..at], .Spelled), mut out) }
+            open = to
+            out.push(text[at..next])
+        }
+        at = next
+    }
+    if open < to { say_apart(text, open, to, literal(text[open..to], .Spelled), mut out) }
+}
+
+/// Whether `text` starts with a face or a heart drawn with signs.
+priv fn is_face(text: str) -> bool {
+    text.starts_with(":D") || text.starts_with(":)") || text.starts_with(":(") || text.starts_with(";)") || text.starts_with(":P") || text.starts_with("<3")
+}
+
+/// Whether the character `text` is a symbol that would be lost without its name.
+priv fn is_unread(text: str, in_word: bool) -> bool {
+    let lettered = false
+    for c in text.chars() {
+        if symbol_name(std.text.Char(c)) is .Some(_) && !is_prose_mark(std.text.Char(c)) && !(in_word && is_letter(c)) { return true }
+        lettered = lettered || is_letter(c)
+    }
+    for c in text.chars() {
+        if is_letter(c) || c == ' ' || is_prose_mark(std.text.Char(c)) { continue }
+        if !(lettered && std.text.combining_class(std.text.Char(c)) > 0) { return true }
+    }
+    false
+}
