@@ -1,0 +1,86 @@
+/// The forms of a telephone number.
+namespace ema
+
+/// Whether `word` announces a telephone number.
+fn is_phone_cue(word: str) -> bool {
+    match std.text.ascii_lower_str(word) { "telefon" | "tel" | "telefon:" | "tel:" => true, _ => false }
+}
+
+/// Whether `text` could be the first group of a telephone number that no word announces.
+fn starts_phone(text: str) -> bool { text.starts_with("+90") || text == "0" || text.starts_with("0-") || has_area_code(text) }
+
+/// Whether `text` starts with the zero and the area code of a telephone number, or is one in one piece.
+fn has_area_code(text: str) -> bool {
+    if !text.starts_with("0") { return false }
+    let prefix = text[..std.num.min(text.find("-") ?? text.len(), text.find("(") ?? text.len())]
+    prefix.len() == 4 && all_digits(prefix) || text.len() >= 10 && all_digits(text)
+}
+
+/// Whether `text` could be one group of a telephone number.
+fn is_phone_group(text: str) -> bool {
+    let (signs, plain) = (text.len() > 0, text.len() <= 4 && is_digit(first_char(text)))
+    for c in text.chars() {
+        signs = signs && (is_digit(c) || c == '+' || c == '-' || c == '(' || c == ')')
+        plain = plain && c < 128 && is_word_char(c)
+    }
+    signs || plain
+}
+
+/// Whether `text` is the last group of a telephone number with an ending, like `67'den`.
+fn is_ended_group(text: str) -> bool {
+    let base = base_of(text)
+    for c in text[base.len()..].chars() { if !(is_word_char(c) || is_apostrophe(c) || c == ')') { return false } }
+    base != text && is_phone_group(base)
+}
+
+fn is_phone_gap(text: str) -> bool {
+    for c in text.chars() { if c != ' ' && c != '(' && c != ')' && c != '-' { return false } }
+    true
+}
+
+/// The digits of `text`, without anything else.
+fn only_digits(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if is_digit(c) { out.push_char(std.text.Char(c)) } }
+    out
+}
+
+/// Reads a telephone number in one of its usual groupings. `cued` says that a word like `telefon` comes
+/// before it, which allows leaving the zero out.
+fn read_phone(text: str, cued: bool) -> Option<str> {
+    let open = false
+    let last: std.text.Char = ' '
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' => { if open { return .None } else { open = true } },
+            ')' => { if !open { return .None } else { open = false } },
+            '+' => { if at > 0 { return .None } },
+            ' ' | '-' => { if c == last { return .None } },
+            _ => { if !is_digit(c) { return .None } },
+        }
+        last = std.text.Char(c)
+    }
+    if open || last == '-' || last == ' ' { return .None }
+    let number = only_digits(text)
+    let (abroad, zero) = (text.starts_with("+90"), number.starts_with("0") && number.len() == 11)
+    if abroad && number.len() != 12 || !abroad && !zero && !(cued && number.len() == 10) { return .None }
+    let sizes = ""
+    for group in text.replace("(", " ").replace(")", " ").replace("-", " ").replace("+", "").split(" ") { if group != "" { sizes.push("${group.len()} ") } }
+    let usual = match sizes {
+        "2 3 3 2 2 " => abroad,
+        "4 3 2 2 " | "1 3 3 2 2 " => zero,
+        "3 3 2 2 " => !abroad && !zero,
+        "10 " | "11 " | "12 " => true,
+        _ => false,
+    }
+    if !usual { return .None }
+    let said: Vec<str> = []
+    if abroad { said.push("artı doksan") }
+    if zero { said.push("sıfır") }
+    let rest = number[number.len() - 10..]
+    for (a, b) in [(0u64, 3u64), (3, 6), (6, 8), (8, 10)] {
+        let group = rest[a..b].clone()
+        said.push(match Number.parse(group, false) { .Some(n) => n.say(), .None => digits(group) })
+    }
+    .Some(std.text.join(said, " "))
+}

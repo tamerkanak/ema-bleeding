@@ -1,0 +1,407 @@
+/// Cuts a text into the pieces the readers look at.
+namespace ema
+
+/// Bytes `from..to` of a text, without the punctuation around them.
+@derive(Copy) struct Token {
+    from: u64, to: u64,
+    /// A single character with nothing but quotes between it and the spaces around it.
+    alone: bool,
+}
+
+fn is_space(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+fn is_letter(c: u32) -> bool { std.text.is_alphabetic(std.text.Char(c)) }
+
+/// Whether `c` is a digit of any script, or a sign with a number in it, like `½`.
+fn is_number_sign(c: u32) -> bool { is_digit(c) || c > 127 && !is_letter(c) && std.text.is_alphanumeric(std.text.Char(c)) }
+
+fn has_number(text: str) -> bool {
+    for c in text.chars() { if is_number_sign(c) { return true } }
+    false
+}
+
+fn is_apostrophe(c: u32) -> bool { c == '\'' || c == '’' }
+
+fn is_currency_sign(c: u32) -> bool { c == '₺' || c == '$' || c == '€' || c == '£' }
+
+/// The first character of `text`, or a space when there is none.
+fn first_char(text: str) -> std.text.Char {
+    if text.len() == 0 { ' ' } else { text.decode_char(0).c }
+}
+
+/// The last character of `text`, or a space when there is none.
+fn last_char(text: str) -> std.text.Char {
+    if text.len() == 0 { ' ' } else { text.decode_char(text.char_start_before(text.len())).c }
+}
+
+/// `text` up to its first apostrophe.
+fn base_of(text: str) -> str {
+    for (at, c) in text.char_indices() { if is_apostrophe(c) { return text[..at].clone() } }
+    text.clone()
+}
+
+/// `text` cut at its apostrophes.
+fn apostrophe_parts(text: str) -> Vec<str> { text.replace("’", "'").split("'") }
+
+/// `text` as a word and the ending after its apostrophe, which is empty when there is none. Refuses an
+/// apostrophe with nothing after it, and a second one.
+fn split_ending(text: str) -> Option<(str, str)> {
+    let parts = apostrophe_parts(text)
+    if parts.len() == 1 {
+        .Some((parts[0].clone(), ""))
+    } else if parts.len() == 2 && parts[1] != "" {
+        .Some((parts[0].clone(), parts[1].clone()))
+    } else {
+        .None
+    }
+}
+
+/// Punctuation that separates pieces.
+priv fn is_break(c: u32) -> bool {
+    match c {
+        ';' | '!' | '?' | '(' | ')' | '{' | '}' | '[' | ']' | '«' | '»' | '"' | '“' | '”' => true,
+        _ => false,
+    }
+}
+
+/// Whether `text` is an e-mail or web address by its looks.
+fn is_address(text: str) -> bool { text.contains("@") || text.contains("://") || text.starts_with("www.") }
+
+/// Whether `text` must stay in one piece: an address, or letters and digits mixed.
+fn is_code(text: str) -> bool {
+    if is_address(text) { return true }
+    let (letters, numbers, joined) = (false, false, false)
+    for c in base_of(text).chars() {
+        letters = letters || is_letter(c)
+        numbers = numbers || is_number_sign(c)
+        joined = joined || c == '_'
+    }
+    numbers && (letters || joined)
+}
+
+/// Whether `text` is written in the letters of Roman numerals only.
+fn only_roman(text: str) -> bool {
+    for c in text.chars() {
+        match c { 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M' => {}, _ => { return false } }
+    }
+    true
+}
+
+/// Whether `text`, up to its apostrophe, is an approved abbreviation in capitals.
+fn is_initialism(text: str) -> bool {
+    let base = base_of(text)
+    abbreviation(base) is .Some(_) && !base.ends_with(".")
+}
+
+/// Whether `text`, up to its apostrophe, is an approved foreign name.
+fn is_foreign_name(text: str) -> bool {
+    let base = base_of(text)
+    foreign_name(base) is .Some(_)
+}
+
+/// Whether `text`, up to its apostrophe, is a unit or a currency with an approved reading.
+fn is_label(text: str) -> bool {
+    let base = base_of(text)
+    currency(base) is .Some(_) || unit(base) is .Some(_)
+}
+
+/// Cuts `25TL`, `$25` or `5kg` into the number and its label.
+fn attached_label(text: str) -> Option<(str, str)> {
+    let base = base_of(text)
+    let (first, last) = (first_char(base), last_char(base))
+    if is_currency_sign(first) {
+        let n = if first == '$' { 1u64 } else if first == '£' { 2 } else { 3 }
+        return .Some((base[n..].clone(), base[..n].clone()))
+    }
+    if is_currency_sign(last) {
+        let at = base.char_start_before(base.len())
+        return .Some((base[..at].clone(), base[at..].clone()))
+    }
+    if !(is_digit(first) || first == '+' || first == '-') { return .None }
+    for (at, c) in base.char_indices() {
+        if is_letter(c) || c == '°' {
+            let label = base[at..]
+            return if is_label(label) || unit_like(label) || unread_unit(label) { .Some((base[..at].clone(), label.clone())) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Whether `text` is the last word of a name of several words.
+priv fn ends_long_name(text: str) -> bool {
+    for name in LONG_NAMES { if name.ends_with(text) && name.ends_with(" $text") { return true } }
+    false
+}
+
+fn has_attached_label(text: str) -> bool { match attached_label(text) { .Some(_) => true, .None => false } }
+
+/// Whether `text` ends in a quantity, so that a comma after it ends the piece.
+priv fn is_quantity(text: str) -> bool {
+    if is_label(text) { return true }
+    match attached_label(text) { .Some((number, label)) => number != "" && base_of(text).ends_with(label), .None => false }
+}
+
+/// Where the single quotes are that come in pairs around words. The others are apostrophes.
+priv fn paired_quotes(text: str) -> Vec<u64> {
+    let pairs: Vec<u64> = []
+    if !text.contains("'") && !text.contains("‘") { return pairs }
+    let open: Option<(u64, u32)> = .None
+    let before: std.text.Char = ' '
+    for (at, c) in text.char_indices() {
+        let after = first_char(text[at + std.text.scalar_len(text.byte(at))..])
+        if open is .Some((start, close)) {
+            if c == close && (is_space(after) || is_break(after) || after == ',' || after == '.') {
+                pairs.push(start)
+                pairs.push(at)
+                open = .None
+            }
+        } else if (c == '\'' || c == '‘') && (is_space(before) || is_break(before) && before != ')' || before == ',') && !is_space(after) {
+            open = .Some((at, if c == '‘' { '’' } else { '\'' }))
+        }
+        before = std.text.Char(c)
+    }
+    pairs
+}
+
+priv fn is_edge(c: u32, at: u64, quotes: Vec<u64>) -> bool { is_break(c) || quotes.contains(at) }
+
+/// Where bytes `from..to` begin and end without the punctuation around them, if anything is left. A
+/// period stays where it can mean something: after digits, Roman numerals and abbreviations.
+priv fn trim_piece(text: str, from: u64, to: u64, quotes: Vec<u64>) -> Option<(u64, u64)> {
+    let (a, b) = (from, to)
+    while a < b {
+        let d = text.decode_char(a)
+        if !(is_edge(d.c, a, quotes) || d.c == ',' || d.c == '…') { break }
+        a += d.len
+    }
+    b = trim_edges(text, a, b, quotes, true)
+    if text[a..b].ends_with(",") && !text[a..b].ends_with(",,") { b -= 1 }
+    if text[a..b].ends_with(":") {
+        let head = text[a..b - 1].clone()
+        if !head.contains(":") && !head.contains(",") && (is_initialism(head) || is_foreign_name(head) || ends_long_name(base_of(head))) { b -= 1 }
+    }
+    if text[a..b].ends_with(".") && !text[a..b].ends_with("..") && abbreviation(text[a..b]) is .None {
+        let head = text[a..b - 1]
+        if (!only_roman(head) || is_initialism(head)) && !(head == "" || all_digits(head)) { b -= 1 }
+    }
+    b = trim_edges(text, a, b, quotes, false)
+    if a < b { .Some((a, b)) } else { .None }
+}
+
+/// The end of `from..to` without the separators at its end, and without `…` when `dots` is set.
+priv fn trim_edges(text: str, from: u64, to: u64, quotes: Vec<u64>, dots: bool) -> u64 {
+    let end = to
+    while from < end {
+        let at = text.char_start_before(end)
+        let c = text.decode_char(at).c
+        if !(is_edge(c, at, quotes) || dots && c == '…') { break }
+        end = at
+    }
+    end
+}
+
+/// [[trim_piece]] for an address, which may end in more kinds of punctuation than it holds.
+priv fn trim_address(text: str, from: u64, to: u64, quotes: Vec<u64>) -> Option<(u64, u64)> {
+    let (a, b) = (from, to)
+    while a < b {
+        let d = text.decode_char(a)
+        if !(d.c == '(' || d.c == '[' || d.c == '{' || d.c == '«' || d.c == '"' || d.c == '“' || quotes.contains(a)) { break }
+        a += d.len
+    }
+    if !is_address(text[a..b]) { return .None }
+    while a < b {
+        let at = text.char_start_before(b)
+        match text.decode_char(at).c {
+            '.' | ',' | ';' | '!' | '»' | '"' | '”' | ']' | '}' => { b = at },
+            ')' => {
+                if text[a..b].count(")") <= text[a..b].count("(") { break }
+                b = at
+            },
+            _ => {
+                if !quotes.contains(at) { break }
+                b = at
+            },
+        }
+    }
+    if a < b { .Some((a, b)) } else { .None }
+}
+
+/// Whether `text` holds several runs of digits held together by parentheses, like `0212(555)1234`.
+priv fn is_bracketed_number(text: str) -> bool {
+    let body = if text.starts_with("(") && text.ends_with(")") && text.len() > 1 { text[1..text.len() - 1] } else { text[0..] }
+    if !body.contains("(") && !body.contains(")") { return false }
+    let (runs, inside) = (0u64, false)
+    for c in body.chars() {
+        if is_letter(c) { return false }
+        if is_digit(c) && !inside { runs += 1 }
+        inside = is_digit(c)
+    }
+    runs > 1
+}
+
+/// The approved names of more than one word.
+const LONG_NAMES: [str; 6] = ["Visual Studio Code", "VS Code", "Hugging Face", "GitHub Copilot", "EMA Lightning", "ema lightning"]
+
+/// The ranges of `text` where a comma with no space after it stands between approved abbreviations and
+/// names only, as in `CHP,AKP`. Elsewhere such a comma does not separate words.
+priv fn name_lists(text: str, quotes: Vec<u64>) -> Vec<(u64, u64)> {
+    let lists: Vec<(u64, u64)> = []
+    if !text.contains(",") { return lists }
+    let at: u64 = 0
+    while at < text.len() {
+        let (start, commas, known) = (at, 0u64, true)
+        loop {
+            let end = member_end(text, at, quotes)
+            known = known && match trim_piece(text, at, end, quotes) { .Some((a, b)) => is_initialism(text[a..b]) || is_foreign_name(text[a..b]), .None => false }
+            at = end
+            if !text[at..].starts_with(",") || ends_member(text, at + 1, quotes) { break }
+            commas += 1
+            at += 1
+        }
+        if commas > 0 && known { lists.push((start, at)) }
+        while at < text.len() && ends_member(text, at, quotes) { at += std.text.scalar_len(text.byte(at)) }
+    }
+    lists
+}
+
+/// Whether a member of a list cannot go on at byte `at`.
+priv fn ends_member(text: str, at: u64, quotes: Vec<u64>) -> bool {
+    if at >= text.len() { return true }
+    let c = text.decode_char(at).c
+    is_space(c) || c == ',' || is_edge(c, at, quotes)
+}
+
+/// Where the member of a list that starts at `from` ends: a word, or a name of several words.
+priv fn member_end(text: str, from: u64, quotes: Vec<u64>) -> u64 {
+    let end = from
+    for name in LONG_NAMES { if end == from && text[from..].starts_with(name) { end = from + name.len() } }
+    while !ends_member(text, end, quotes) { end += std.text.scalar_len(text.byte(end)) }
+    end
+}
+
+/// Whether separators in a piece of mixed letters and digits stand between quantities: `25kg;30kg`.
+priv fn separates_quantities(text: str) -> bool {
+    let (start, separated) = (0u64, false)
+    for (at, c) in text.char_indices() {
+        if c == ';' || c == ',' {
+            if is_quantity(text[start..at]) || c == ';' && has_attached_label(text[start..at]) { return true }
+            separated = true
+            start = at + 1
+        }
+    }
+    separated && is_quantity(text[start..])
+}
+
+/// Whether `word` announces a date or a time.
+fn is_time_cue(word: str) -> bool { match cue_key(word) { "tarih" | "tarihi" | "saat" => true, _ => false } }
+
+/// `word` in lower case, without a colon after it.
+fn cue_key(word: str) -> str { lower_tr(if word.ends_with(":") { word[..word.len() - 1] } else { word[0..] }) }
+
+/// The pieces of `text`, in order.
+fn scan(text: str) -> Vec<Token> {
+    let quotes = paired_quotes(text)
+    let lists = name_lists(text, quotes)
+    let tokens: Vec<Token> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let d = text.decode_char(from)
+        if is_space(d.c) {
+            from += d.len
+            continue
+        }
+        let to = from
+        while to < text.len() && !is_space(text.decode_char(to).c) { to += text.decode_char(to).len }
+        scan_atom(text, from, to, quotes, lists, mut tokens)
+        from = to
+    }
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if text[t.from..t.to].ends_with(".") && closes_code(text, tokens, i) { tokens[i].to = t.to - 1 }
+        tokens[i].alone = text[t.from..t.to].char_count() == 1 && stands_alone(text, t, quotes)
+    }
+    tokens
+}
+
+/// Whether the period of token `last` ends a sentence after a code, a telephone number or an IBAN. After
+/// any other number it can make an ordinal of it.
+priv fn closes_code(text: str, tokens: Vec<Token>, last: u64) -> bool {
+    let end = tokens[last].to - 1
+    if zero_padded(text[tokens[last].from..end]) { return true }
+    let (i, groups) = (last, true)
+    loop {
+        let word = text[tokens[i].from..if i == last { end } else { tokens[i].to }].clone()
+        let cued = i > 0 && is_phone_cue(text[tokens[i - 1].from..tokens[i - 1].to])
+        if groups && (cued || starts_phone(word)) && read_phone(text[tokens[i].from..end], cued) is .Some(_) { return true }
+        if i < last && word.starts_with("TR") { return true }
+        groups = groups && is_phone_group(word)
+        for c in word.chars() { if !is_digit(c) && !(groups || c >= 'A' && c <= 'Z') { return false } }
+        if i == 0 || text[tokens[i - 1].to..tokens[i].from].trim() != "" { return false }
+        i -= 1
+    }
+}
+
+/// Cuts the run of characters `from..to`, which holds no spaces.
+priv fn scan_atom(text: str, from: u64, to: u64, quotes: Vec<u64>, lists: Vec<(u64, u64)>, mut tokens: Vec<Token>) {
+    if is_bracketed_number(text[from..to]) {
+        let (first, last) = (quotes.contains(from), quotes.contains(text.char_start_before(to)))
+        let start = if first { from + std.text.scalar_len(text.byte(from)) } else { from }
+        tokens.push(Token { from: start, to: if last { text.char_start_before(to) } else { to }, alone: false })
+        return
+    }
+    if trim_address(text, from, to, quotes) is .Some((a, b)) {
+        tokens.push(Token { from: a, to: b, alone: false })
+        return
+    }
+    let (a, b) = match trim_piece(text, from, to, quotes) { .Some(r) => r, .None => { return } }
+    let body = text[a..b]
+    let head = if body.ends_with(".") { body[..body.len() - 1] } else { body[0..] }
+    if abbreviation(body) is .Some(_) && body.ends_with(".") || only_roman(head) && !is_initialism(body) {
+        tokens.push(Token { from: a, to: b, alone: false })
+        return
+    }
+    let colon = body.find(":") ?? body.len()
+    let cued = is_time_cue(body[..colon]) || colon == 0 && tokens.len() > 0 && is_time_cue(text[tokens[tokens.len() - 1].from..tokens[tokens.len() - 1].to])
+    if colon < body.len() && cued && is_digit(first_char(body[colon + 1..])) {
+        tokens.push(Token { from: a, to: a + colon + 1, alone: false })
+        if trim_piece(text, a + colon + 1, to, quotes) is .Some((x, y)) { tokens.push(Token { from: x, to: y, alone: false }) }
+        return
+    }
+    if is_code(body) && !separates_quantities(body) {
+        tokens.push(Token { from: a, to: b, alone: false })
+        return
+    }
+    let start = from
+    for (offset, c) in text[from..to].char_indices() {
+        let at = from + offset
+        let edge = is_edge(c, at, quotes)
+        let next = first_char(text[at..to][std.text.scalar_len(text.byte(at))..])
+        let listed = false
+        for (x, y) in lists { listed = listed || x < at && at < y }
+        let comma = c == ',' && (listed || (is_digit(next) || next == '+' || next == '-' || is_currency_sign(next)) && is_quantity(text[start..at]))
+        if edge || comma {
+            if trim_piece(text, start, at, quotes) is .Some((x, y)) { tokens.push(Token { from: x, to: y, alone: false }) }
+            start = at + std.text.scalar_len(text.byte(at))
+        }
+    }
+    if start < to && trim_piece(text, start, to, quotes) is .Some((x, y)) { tokens.push(Token { from: x, to: y, alone: false }) }
+}
+
+/// Whether only quotes lie between the token and the spaces around it.
+priv fn stands_alone(text: str, t: Token, quotes: Vec<u64>) -> bool {
+    let at = t.from
+    while at > 0 {
+        at = text.char_start_before(at)
+        let c = text.decode_char(at).c
+        if is_space(c) { break }
+        if !(c == '"' || c == '“' || quotes.contains(at)) { return false }
+    }
+    at = t.to
+    while at < text.len() {
+        let d = text.decode_char(at)
+        if is_space(d.c) { break }
+        if !(d.c == '"' || d.c == '”' || quotes.contains(at)) { return false }
+        at += d.len
+    }
+    true
+}

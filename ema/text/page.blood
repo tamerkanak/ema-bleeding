@@ -1,0 +1,164 @@
+/// What the readers share: the text cut into pieces, and what a reading is.
+namespace ema
+
+/// A text and its pieces. Words are separated by single spaces.
+struct Page {
+    text: str,
+    tokens: Vec<Token>,
+    /// How many pieces the readers may look at. A postal address ahead ends their view.
+    visible: u64,
+    /// Where the last settled reading ended.
+    settled: u64,
+}
+
+/// What a reader found at a piece.
+struct Found {
+    /// The piece after the last one read.
+    next: u64,
+    /// The byte after the last one read.
+    to: u64,
+    said: str,
+    /// Set when the text is said the way it is written because no reading fits. Such words keep clear
+    /// of the letters next to them.
+    literal: bool,
+}
+
+/// How to say a text that has no reading.
+@derive(Copy, Eq) enum Literal {
+    /// Letter by letter and digit by digit.
+    Spelled,
+    /// Words as words and numbers as numbers.
+    Words,
+    /// As `Words`, and a unit after a number by its name.
+    Amount,
+}
+
+/// Piece `i`.
+fn Page.word(p: Page, i: u64) -> str { p.span(i, i) }
+
+fn Page.has(p: Page, i: u64) -> bool { i < p.visible }
+
+/// Whether only a space lies between piece `i` and the next one.
+fn Page.next_to(p: Page, i: u64) -> bool {
+    i + 1 < p.visible && p.tokens[i + 1].from == p.tokens[i].to + 1 && p.text.byte(p.tokens[i].to) == ' '
+}
+
+/// Whether piece `i` follows the one before it directly, or after a space.
+fn Page.close_behind(p: Page, i: u64) -> bool { i > 0 && (p.tokens[i - 1].to == p.tokens[i].from || p.next_to(i - 1)) }
+
+/// The text from piece `first` through piece `last`.
+fn Page.span(p: Page, first: u64, last: u64) -> str { p.text[p.tokens[first].from..p.tokens[last].to].clone() }
+
+/// A reading of the pieces up to `last`.
+fn Page.found(p: Page, last: u64, move said: str) -> Found { Found { next: last + 1, to: p.tokens[last].to, said, literal: false } }
+
+/// The pieces `first` to `last`, said the way they are written.
+fn Page.as_written(p: Page, first: u64, last: u64, how: Literal) -> Found { p.loosely(last, literal(p.span(first, last), how)) }
+
+/// `said` for the pieces up to `last`, where the text leaves some doubt.
+fn Page.loosely(p: Page, last: u64, move said: str) -> Found { Found { next: last + 1, to: p.tokens[last].to, said, literal: true } }
+
+/// The last piece of the run of numbers that starts at `i`, as in `1 234 567`.
+fn Page.number_end(p: Page, i: u64) -> u64 {
+    let end = i
+    if !is_numeric(p.word(i)) { return end }
+    while p.next_to(end) && is_numeric(p.word(end + 1)) { end += 1 }
+    end
+}
+
+/// Whether `text` is made of digits and the signs numbers are written with.
+fn is_numeric(text: str) -> bool {
+    for c in text.chars() {
+        match c { '+' | '-' | '.' | ',' | '–' => {}, _ => { if !is_digit(c) { return false } } }
+    }
+    has_digit(text)
+}
+
+/// Adds `word` to `out`, after a space unless there is one.
+priv fn add_word(word: str, mut out: str) {
+    if out.len() > 0 && !out.ends_with(" ") { out.push(" ") }
+    out.push(word)
+}
+
+/// `Unikod U artı` and the number of `c`.
+priv fn add_code_point(c: u32, mut out: str) {
+    add_word("unikod u artı", mut out)
+    let wide = if c > 0xFFFF { if c > 0xFFFFF { 6u32 } else { 5 } } else { 4 }
+    for step in 0u32..wide {
+        let d = c >> (4 * (wide - 1 - step)) & 15
+        add_word(letter_name(std.text.Char(if d < 10 { d + 48 } else { d + 55 })) ?? digit_name(d), mut out)
+    }
+}
+
+/// Says `source` the way it is written.
+fn literal(source: str, how: Literal) -> str {
+    let out = ""
+    let (at, number_end, after_number) = (0u64, 0u64, false)
+    while at < source.len() {
+        let d = source.decode_char(at)
+        if d.c == ' ' {
+            out.push(" ")
+            at += 1
+            continue
+        }
+        if how == .Amount && after_number {
+            let end = at + if d.c == '°' { d.len } else { 0 }
+            while end < source.len() && is_word_char(source.decode_char(end).c) { end += source.decode_char(end).len }
+            if unit(source[at..end]) is .Some(name) {
+                add_word(name, mut out)
+                at = end
+                after_number = false
+                continue
+            }
+        }
+        after_number = is_digit(d.c)
+        if is_digit(d.c) {
+            let end = at
+            if how != .Spelled {
+                if at >= number_end {
+                    number_end = at
+                    while number_end < source.len() && (is_digit(source.byte(number_end).to_u32()) || source.byte(number_end) == '.' || source.byte(number_end) == ',') { number_end += 1 }
+                }
+                if Number.parse(source[at..number_end].clone(), false) is .Some(n) {
+                    add_word(n.say(), mut out)
+                    at = number_end
+                    continue
+                }
+            }
+            while end < source.len() && is_digit(source.byte(end).to_u32()) { end += 1 }
+            let number: Option<Number> = if how == .Spelled { .None } else { Number.parse(source[at..end].clone(), false) }
+            add_word(match number { .Some(n) => n.say(), .None => digits(source[at..end]) }, mut out)
+            at = end
+        } else if is_letter(d.c) && symbol_name(d.c) is .None {
+            let end = at
+            while end < source.len() && is_letter(source.decode_char(end).c) { end += source.decode_char(end).len }
+            let word = source[at..end]
+            if how == .Spelled {
+                for c in word.chars() {
+                    if letter_name(std.text.Char(c)) is .Some(name) { add_word(name, mut out) } else { add_code_point(c, mut out) }
+                }
+            } else {
+                add_word(label_name(word) ?? word.clone(), mut out)
+            }
+            at = end
+        } else {
+            let end = source.next_grapheme(at)
+            if at + d.len == end && symbol_name(d.c) is .Some(name) {
+                add_word(name, mut out)
+            } else {
+                for c in source[at..end].chars() { add_code_point(c, mut out) }
+            }
+            at = end
+        }
+    }
+    out
+}
+
+/// The name of an abbreviation or a currency.
+fn label_name(word: str) -> Option<str> {
+    if abbreviation(word) is .Some(name) { return .Some(name) }
+    if currency(word) is .Some(c) { .Some(c.major) } else { .None }
+}
+
+/// Whether `c` is a letter or a digit.
+fn is_word_char(c: u32) -> bool { is_letter(c) || is_number_sign(c) }
