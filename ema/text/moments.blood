@@ -1,0 +1,193 @@
+/// Reads dates and times.
+namespace ema
+
+/// A date that exists.
+@derive(Copy) struct Date {
+    day: u64, month: u64, year: u64,
+    /// Written with the year in front, so that an ending belongs to the day.
+    year_first: bool,
+    /// Written `12/05/2026`, which could also be a fraction or a month before a day.
+    doubtful: bool,
+}
+
+/// `text` as a whole number of at most `most` digits.
+priv fn small(text: str, most: u64) -> Option<u64> {
+    if text.len() > most || !all_digits(text) { return .None }
+    let value: u64 = 0
+    for c in text.chars() { value = value * 10 + (c - 48).to_u64() }
+    .Some(value)
+}
+
+/// Reads `12.05.2026`, `2026-05-12`, `2026/05/12` and `12/05/2026`.
+fn Date.parse(text: str) -> Option<Date> {
+    let (dots, slashes) = (text.contains("."), text.contains("/"))
+    let parts = text.split(if dots { "." } else if slashes { "/" } else { "-" })
+    if parts.len() != 3 { return .None }
+    let year_first = !dots && (!slashes || parts[0].len() == 4)
+    let (d, m, y) = if year_first { (2u64, 1u64, 0u64) } else { (0u64, 1u64, 2u64) }
+    if parts[y].len() != 4 || !dots && (parts[d].len() != 2 || parts[m].len() != 2) { return .None }
+    let day = small(parts[d], 2) ?? return .None
+    let month = small(parts[m], 2) ?? return .None
+    let year = small(parts[y], 4) ?? return .None
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days: u64 = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, _ => { return .None } }
+    if year == 0 || day == 0 || day > days { return .None }
+    .Some(Date { day, month, year, year_first, doubtful: slashes && !year_first })
+}
+
+/// `on iki Mayıs iki bin yirmi altı`, with the ending that was written after the date. The ending fits
+/// the number written last and moves to the year, which is said last.
+priv fn Date.say(d: Date, suffix: str) -> Option<str> {
+    let said = "${cardinal(d.day)} ${month(d.month) ?? ""} ${cardinal(d.year)}"
+    if suffix == "" { return .Some(said) }
+    let tail = date_tail(stem_of(cardinal(if d.year_first { d.day } else { d.year })), suffix) ?? return .None
+    tail.put(stem_of(said), mut said)
+    .Some(said)
+}
+
+/// A date with a month that exists and a day that need not, `31.02.2026`, said part by part.
+priv fn say_loose_date(text: str) -> Option<str> {
+    let dots = text.contains(".")
+    let parts = text.split(if dots { "." } else { "-" })
+    if parts.len() != 3 { return .None }
+    let day = small(parts[if dots { 0 } else { 2 }], 2) ?? return .None
+    let name = month(small(parts[1], 2) ?? return .None) ?? return .None
+    let year = parts[if dots { 2 } else { 0 }].clone()
+    if year.len() != 4 { return .None }
+    .Some("${cardinal(day)} $name ${cardinal(small(year, 4) ?? return .None)}")
+}
+
+/// The hour and the minute of `14.30` or `14:30`, whether or not a clock can show them.
+priv fn clock_parts(text: str) -> Option<(u64, u64)> {
+    let at = std.num.min(text.find(":") ?? text.len(), text.find(".") ?? text.len())
+    if at == 0 || at > 2 || text.len() != at + 3 { return .None }
+    .Some((small(text[..at].clone(), 2) ?? return .None, small(text[at + 1..].clone(), 2) ?? return .None))
+}
+
+/// `on dört otuz`, for a time a clock can show. Minutes under ten keep their zero.
+priv fn read_clock(text: str) -> Option<str> {
+    let (hour, minute) = clock_parts(text) ?? return .None
+    if hour > 23 || minute > 59 { return .None }
+    .Some(if minute == 0 { cardinal(hour) } else if minute < 10 { "${cardinal(hour)} sıfır ${cardinal(minute)}" } else { "${cardinal(hour)} ${cardinal(minute)}" })
+}
+
+/// Whether the word before piece `i`, which may be followed by a colon, is `a` or `b`.
+priv fn Page.after_cue(p: Page, i: u64, a: str, b: str) -> bool {
+    if !p.close_behind(i) { return false }
+    let at = i - 1
+    if p.word(at) == ":" {
+        if at == 0 || !p.next_to(at - 1) || p.word(at - 1).contains(":") { return false }
+        at -= 1
+    }
+    let key = cue_key(p.word(at))
+    key == a || key == b
+}
+
+/// Whether `text` is made of digits and the signs dates and times are written with.
+priv fn is_moment(text: str) -> bool {
+    for c in text.chars() {
+        match c { '.' | ':' | '-' | '/' => {}, _ => { if !is_number_sign(c) { return false } } }
+    }
+    is_number_sign(first_char(text))
+}
+
+/// Reads a date or a time.
+fn Page.moment(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    let (base, suffix) = split_ending(word) ?? return .None
+    if !is_moment(base) { return .None }
+    let (dots, dashes, slashes) = (base.count("."), base.count("-"), base.count("/"))
+    if dots == 2 || (dashes == 2 || slashes == 2) && base.len() >= 8 {
+        let cue = p.after_cue(i, "tarih", "tarihi")
+        if dots == 2 && !cue && Number.parse(base, false) is .Some(_) { return .None }
+        let d = Date.parse(base) ?? return .Some(p.unclear(i, say_loose_date(word)))
+        let said = d.say(suffix) ?? return .Some(p.unclear(i, say_loose_date(word)))
+        let sure = cue || d.year_first && slashes == 2 || p.date_ahead(i) || p.clock_ahead(i, d, suffix)
+        if sure { return .Some(p.found(i, said)) }
+        return .Some(if d.doubtful { p.as_written(i, i, .Words) } else { p.loosely(i, said) })
+    }
+    let cue = p.after_cue(i, "saat", "saat")
+    if !base.contains(":") && !(dots == 1 && (cue || suffix != "" && clock_parts(base) is .Some(_))) { return .None }
+    let said = read_clock(base) ?? return .Some(p.unclear(i, say_loose_clock(word)))
+    if suffix != "" {
+        if !(case_of(stem_of(said), suffix) is .Some(.Locative)) { return .Some(p.unclear(i, say_loose_clock(word))) }
+        said.push(suffix)
+    }
+    .Some(if cue || base.contains(".") && suffix != "" { p.found(i, said) } else { p.loosely(i, said) })
+}
+
+/// The hour and the minute as numbers, for a time no clock shows.
+priv fn say_loose_clock(text: str) -> Option<str> {
+    let (hour, minute) = clock_parts(text) ?? return .None
+    .Some("${cardinal(hour)} ${cardinal(minute)}")
+}
+
+/// `said`, or piece `i` as written.
+priv fn Page.unclear(p: Page, i: u64, move said: Option<str>) -> Found {
+    match said { .Some(s) => p.loosely(i, s), .None => p.as_written(i, i, .Words) }
+}
+
+/// Whether `tarihinde` or `tarihine` follows.
+priv fn Page.date_ahead(p: Page, i: u64) -> bool {
+    if !p.next_to(i) { return false }
+    match cue_key(p.word(i + 1)) { "tarihinde" | "tarihine" => true, _ => false }
+}
+
+/// Whether the date and what follows read like `12/05/2026'da saat 14.30'da`.
+priv fn Page.clock_ahead(p: Page, i: u64, d: Date, suffix: str) -> bool {
+    if !p.next_to(i) || !p.next_to(i + 1) || p.word(i + 1).contains(":") || cue_key(p.word(i + 1)) != "saat" { return false }
+    let number = cardinal(if d.year_first { d.day } else { d.year })
+    if !(case_of(stem_of(number), suffix) is .Some(.Locative)) { return false }
+    let (base, ending) = split_ending(p.word(i + 2)) ?? return false
+    let said = read_clock(base) ?? return false
+    case_of(stem_of(said), ending) is .Some(.Locative)
+}
+
+/// Reads `09.00-18.30`, in one piece or with spaces around the dash.
+fn Page.clock_range(p: Page, i: u64) -> Option<Found> {
+    let first = p.word(i).replace("–", "-")
+    let dash = first.find("-") ?? first.len()
+    if !starts_like_clock(first[..dash]) { return .None }
+    let end = i
+    if dash == first.len() {
+        if !p.next_to(i) || !p.word(i + 1).starts_with("-") && !p.word(i + 1).starts_with("–") { return .None }
+        end += 1
+    }
+    if p.word(end).ends_with("-") || p.word(end).ends_with("–") {
+        if !p.next_to(end) { return .None }
+        end += 1
+    }
+    let whole = p.span(i, end).replace("–", "-")
+    let cut = whole.find("-") ?? return .None
+    let from = read_clock(whole[..cut].trim().clone())
+    let to = read_clock(whole[cut + 1..].trim().clone())
+    match (from, to) {
+        (.Some(a), .Some(b)) => .Some(p.found(end, "$a ${if p.between_ahead(end) { "ile" } else { "ila" }} $b")),
+        _ => .Some(p.unclear_span(i, end)),
+    }
+}
+
+/// The pieces `first` to `last`, which look like times but are not.
+priv fn Page.unclear_span(p: Page, first: u64, last: u64) -> Found {
+    match say_loose_clock(p.span(first, last)) { .Some(s) => p.loosely(last, s), .None => p.as_written(first, last, .Words) }
+}
+
+/// Whether `text` begins like a time: an hour, a mark and two digits.
+priv fn starts_like_clock(text: str) -> bool {
+    let base = base_of(text)
+    let parts = base.split(if base.contains(":") { ":" } else { "." })
+    if parts.len() < 2 || parts.len() > 2 && !base.contains(":") { return false }
+    all_digits(parts[0]) && parts[0].len() <= 2 && all_digits(parts[1]) && parts[1].len() == 2
+}
+
+/// Whether `arasında` or a word like it follows, which joins the two times with `ile`.
+priv fn Page.between_ahead(p: Page, last: u64) -> bool {
+    if !p.next_to(last) { return false }
+    let key = cue_key(p.word(last + 1))
+    match key { "saat" | "saatleri" | "saatlerinde" | "saatlerine" => {}, _ => { return is_between(key) } }
+    p.next_to(last + 1) && is_between(cue_key(p.word(last + 2)))
+}
+
+priv fn is_between(key: str) -> bool {
+    match key { "arası" | "arasında" | "arasındaki" | "aralığı" | "aralığında" => true, _ => false }
+}
