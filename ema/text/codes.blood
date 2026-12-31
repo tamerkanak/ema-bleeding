@@ -1,0 +1,369 @@
+/// Reads what is said sign by sign: telephone numbers, IBANs, codes, e-mail and web addresses. Also the
+/// words that have a reading of their own.
+namespace ema
+
+/// The last group of the telephone number that starts at `i`.
+priv fn Page.phone_end(p: Page, i: u64) -> u64 {
+    let end = i
+    while p.has(end + 1) && is_phone_group(p.word(end + 1)) && is_phone_gap(p.text[p.tokens[end].to..p.tokens[end + 1].from]) { end += 1 }
+    end
+}
+
+/// Reads a telephone number. One that is not complete is spelled.
+fn Page.phone(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    let split_zero = word == "0" && p.has(i + 2) && p.word(i + 1).len() == 3 && all_digits(p.word(i + 1)) && p.word(i + 2).len() >= 2 && all_digits(p.word(i + 2))
+    let cued = has_digit(word) && p.close_behind(i) && is_phone_cue(p.word(i - 1))
+    let ahead = if p.has(i + 1) { p.word(i + 1).clone() } else { "" }
+    let counted = is_label(ahead) || match lower_tr(ahead) { "kişi" | "adet" | "gün" | "yaş" => true, _ => false }
+    let national = has_area_code(word) || word.starts_with("0") && (split_zero || cued)
+    if !(word.starts_with("+90") || national || word.starts_with("0-") || cued && !counted && all_digits(word)) { return .None }
+    if cued && counted || counted && is_range(word) { return .None }
+    let end = p.phone_end(i)
+    let whole = p.span(i, end)
+    let count = only_digits(whole).len()
+    if !(word.starts_with("+90") && (end > i || count == 12) || national || word.starts_with("0-") && count == 11 || cued) { return .None }
+    if read_phone(whole, cued) is .Some(said) { return .Some(p.found(end, said)) }
+    if p.money_end(i) is .Some(_) { return .None }
+    // An ending on the last group keeps the number from being read, but belongs to it.
+    if p.has(end + 1) && is_phone_gap(p.text[p.tokens[end].to..p.tokens[end + 1].from]) && is_ended_group(p.word(end + 1)) { end += 1 }
+    .Some(p.as_written(i, end, .Spelled))
+}
+
+/// Whether pieces `i + 1` and `i + 2` are groups of four digits.
+priv fn Page.fours_ahead(p: Page, i: u64) -> bool {
+    p.has(i + 2) && p.word(i + 1).len() == 4 && all_digits(p.word(i + 1)) && p.word(i + 2).len() == 4 && all_digits(p.word(i + 2))
+}
+
+/// Whether piece `i` starts like an IBAN: two letters and digits.
+priv fn Page.starts_iban(p: Page, i: u64) -> bool {
+    let word = p.word(i)
+    if word == "TR" { return p.has(i + 1) && p.word(i + 1).len() == 2 && all_digits(p.word(i + 1)) }
+    if word.len() < 4 { return false }
+    let (at, numbers) = (0u64, 0u64)
+    for c in word.chars() {
+        if c >= 128 || !is_word_char(c) || at < 2 && is_digit(c) { return false }
+        if is_digit(c) { numbers += 1 }
+        at += 1
+    }
+    let full = numbers + 2 == word.len()
+    if word.starts_with("TR") || word.starts_with("tr") {
+        full || word.len() == 26 || word.len() == 4 && (numbers > 0 || p.fours_ahead(i))
+    } else {
+        word.len() == 4 && full && p.fours_ahead(i)
+    }
+}
+
+/// Reads an IBAN whose check digits are right. Any other is spelled.
+fn Page.iban(p: Page, i: u64) -> Option<Found> {
+    if !p.starts_iban(i) { return .None }
+    let (end, count) = (i, p.word(i).len())
+    while p.next_to(end) {
+        let next = p.word(end + 1)
+        let number = is_digit(first_char(next))
+        let (capital, numbers) = (true, has_digit(next))
+        for c in next.chars() { capital = capital && (is_digit(c) || c >= 'A' && c <= 'Z') }
+        if is_initialism(next) || is_label(next) || !capital && !number || !numbers && next.len() > 4 { break }
+        if count >= 26 {
+            let base = base_of(next)
+            if !number || Date.parse(base) is .Some(_) || read_operand(next) is .Some(_) { break }
+            if starts_like_clock(base) || all_digits(next) && p.next_to(end + 1) && is_label(p.word(end + 2)) { break }
+        }
+        count += next.len()
+        end += 1
+    }
+    .Some(p.either(i, end, read_iban(p.span(i, end)), .Spelled))
+}
+
+priv fn read_iban(text: str) -> Option<str> {
+    let groups = text.split(" ")
+    for k in 0..groups.len() { if groups.len() > 1 && (groups.len() != 7 || groups[k].len() != (if k < 6 { 4 } else { 2 })) { return .None } }
+    let code = std.text.join(groups, "")
+    if code.len() != 26 || !code.starts_with("TR") || !all_digits(code[2..]) { return .None }
+    // ISO 7064: the country and the check digits go to the end, letters count from 10.
+    let left: u64 = 0
+    for c in "${code[4..]}2927${code[2..4]}".chars() { left = (left * 10 + (c - 48).to_u64()) % 97 }
+    let check = (code.byte(2) - 48) * 10 + code.byte(3) - 48
+    if left != 1 || check < 2 || check > 98 { return .None }
+    let said = "te re ${digits(code[2..4])}"
+    let at: u64 = 4
+    while at < 26 {
+        said.push(", ")
+        said.push(digits(code[at..std.num.min(at + 4, 26)]))
+        at += 4
+    }
+    .Some(said)
+}
+
+/// Whether a word up to three pieces back says that a code follows.
+priv fn Page.after_code_cue(p: Page, i: u64) -> bool {
+    for back in 1..4 {
+        if back > i { return false }
+        let at = i - back
+        let gap = p.text[p.tokens[at].to..p.tokens[at + 1].from]
+        if gap == "" { return false }
+        for c in gap.chars() { if c != ' ' && c != ':' { return false } }
+        let lettered = false
+        for c in p.word(at).chars() { lettered = lettered || is_letter(c) }
+        if !lettered { continue }
+        let key = cue_key(p.word(at))
+        if names_amount(key) { return false }
+        if names_code(key) { return true }
+    }
+    false
+}
+
+/// `text` without a period at its end.
+priv fn without_period(text: str) -> str { text[..text.len() - (if text.ends_with(".") { 1 } else { 0 })].clone() }
+
+/// Whether piece `i` is a group of up to four digits.
+priv fn Page.code_group(p: Page, i: u64) -> bool { all_digits(without_period(p.word(i))) && without_period(p.word(i)).len() <= 4 }
+
+/// Whether piece `i` is part of an amount or a calculation.
+priv fn Page.is_counted(p: Page, i: u64) -> bool {
+    if p.amount(i) is .Some(_) { return true }
+    if p.calculation(i) is .Some(_) { return true }
+    p.next_to(i) && is_amount_tail(p.word(i + 1))
+}
+
+/// Reads a number after a word like `kod` or `müşteri` digit by digit: at least four digits, or groups of
+/// four.
+fn Page.code(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    let body = without_period(word)
+    if !all_digits(body) { return .None }
+    let grouped = !word.ends_with(".") && p.next_to(i) && p.code_group(i + 1)
+    if body.len() < 4 && !grouped || !p.after_code_cue(i) || p.is_counted(i) { return .None }
+    if i > 0 && p.next_to(i - 1) && p.code_group(i - 1) && !p.word(i - 1).ends_with(".") { return .None }
+    let end = i
+    if grouped {
+        if !p.code_group(i) { return .None }
+        while !p.word(end).ends_with(".") && p.next_to(end) && p.code_group(end + 1) { end += 1 }
+        if end - i < 2 || end - i > 7 || p.is_counted(end) { return .None }
+        for k in i..end { if p.word(k).len() != 4 { return .None } }
+    }
+    let code = only_digits(p.span(i, end))
+    if code.len() > 32 { return .None }
+    let found = p.found(end, digits(code))
+    if p.word(end).ends_with(".") { found.to -= 1 }
+    .Some(found)
+}
+
+/// Whether a row of digit groups starts at `i`: up to three digits, then at least two groups of two or
+/// more. Its last piece.
+fn Page.digit_row(p: Page, i: u64) -> Option<u64> {
+    let word = p.word(i)
+    let first = if word.starts_with("+") { word[1..].clone() } else { word.clone() }
+    if !all_digits(first) || first.len() > 3 { return .None }
+    let end = i
+    while p.next_to(end) && all_digits(p.word(end + 1)) && p.word(end + 1).len() > 1 { end += 1 }
+    if end < i + 2 || p.next_to(end) && is_digit(first_char(p.word(end + 1))) && p.word(end + 1).len() > 1 { return .None }
+    // A row that begins earlier takes these groups with it.
+    if word.len() > 1 && !word.starts_with("+") && i > 0 && p.next_to(i - 1) && is_digit(last_char(p.word(i - 1))) { return .None }
+    .Some(end)
+}
+
+/// The spoken ending of a domain.
+priv fn domain_ending(text: str) -> Option<str> {
+    .Some(match std.text.ascii_lower_str(text) {
+        "com" => "kom", "tr" => "te re", "net" => "net", "org" => "org", "gov" => "gov", "edu" => "edu", "app" => "app",
+        _ => { return .None },
+    })
+}
+
+/// Whether `text` is a domain name with a known ending.
+priv fn is_domain(text: str) -> bool {
+    let labels = text.split(".")
+    if labels.len() < 2 || text.len() > 253 { return false }
+    for label in labels {
+        if label == "" || label.len() > 63 || label.starts_with("-") || label.ends_with("-") || std.text.ascii_lower_str(label).starts_with("xn--") { return false }
+        for c in label.chars() { if c >= 128 || !(is_word_char(c) || c == '-') { return false } }
+    }
+    domain_ending(labels[labels.len() - 1]) is .Some(_)
+}
+
+priv fn say_domain(text: str) -> str {
+    let said: Vec<str> = []
+    let labels = text.split(".")
+    for k in 0..labels.len() {
+        let label = labels[k]
+        said.push(if k + 1 == labels.len() { domain_ending(label) ?? "" } else if k == 0 && label == "www" { "çift ve çift ve çift ve" } else { say_signs(label) })
+    }
+    std.text.join(said, " nokta ")
+}
+
+/// Letters as words, digits one by one, and signs by their names.
+priv fn say_signs(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + 1
+        let c = text.byte(at).to_u32()
+        if is_letter(c) {
+            while end < text.len() && is_letter(text.byte(end).to_u32()) { end += 1 }
+            add_word(text[at..end], mut out)
+        } else if is_digit(c) {
+            add_word(digits(text[at..end]), mut out)
+        } else if symbol_name(std.text.Char(c)) is .Some(name) {
+            add_word(name, mut out)
+        }
+        at = end
+    }
+    out
+}
+
+/// Reads an e-mail or web address. With `bare` set, a domain needs no `https://` or `www.`.
+priv fn read_address(text: str, bare: bool) -> Option<str> {
+    for c in text.chars() { if c >= 127 || c < 32 { return .None } }
+    if text.contains("@") && !text.contains("://") && !text.starts_with("www.") {
+        let parts = text.split("@")
+        if parts.len() != 2 || !is_domain(parts[1]) { return .None }
+        let name = parts[0].clone()
+        if name == "" || name.len() > 64 || name.starts_with(".") || name.ends_with(".") || name.contains("..") { return .None }
+        for c in name.chars() { if !(is_word_char(c) || c == '.' || c == '_' || c == '+' || c == '-') { return .None } }
+        return .Some("${say_signs(name)} et ${say_domain(parts[1])}")
+    }
+    let lower = std.text.ascii_lower_str(text)
+    let secure = lower.starts_with("https://")
+    let front = if secure { "ha te te pe es iki nokta eğik çizgi eğik çizgi " } else if lower.starts_with("http://") { "ha te te pe iki nokta eğik çizgi eğik çizgi " } else { "" }
+    if front == "" && !text.starts_with("www.") && !bare { return .None }
+    let body = text[if front == "" { 0 } else if secure { 8 } else { 7 }..].clone()
+    let cut = std.num.min(std.num.min(body.find("/") ?? body.len(), body.find("?") ?? body.len()), body.find("#") ?? body.len())
+    let rest = body[cut..].clone()
+    let host = body[..cut].clone().split(":")
+    if host.len() > 2 || !is_domain(host[0]) || !is_path(rest) { return .None }
+    let said = "$front${say_domain(host[0])}"
+    if host.len() == 2 {
+        let port = small(host[1], 5) ?? return .None
+        if port == 0 || port > 65535 { return .None }
+        said.push(" iki nokta ${digits(host[1])}")
+    }
+    if rest != "" { said.push(" ${say_signs(rest)}") }
+    .Some(said)
+}
+
+/// Whether `text` may follow a domain: only signs that are allowed there, and parentheses in pairs.
+priv fn is_path(text: str) -> bool {
+    let (depth, at) = (0u64, 0u64)
+    while at < text.len() {
+        let c = text.byte(at).to_u32()
+        at += 1
+        match c {
+            '%' => {
+                if at + 2 > text.len() || !std.text.is_ascii_hexdigit(text.byte(at)) || !std.text.is_ascii_hexdigit(text.byte(at + 1)) { return false }
+                at += 2
+            },
+            '(' => { depth += 1 },
+            ')' => {
+                if depth == 0 { return false }
+                depth -= 1
+            },
+            '-' | '.' | '_' | '~' | '!' | '$' | '&' | '\'' | '*' | '+' | ',' | ';' | '=' | ':' | '@' | '/' | '?' | '#' => {},
+            _ => { if !is_word_char(c) { return false } },
+        }
+    }
+    depth == 0 && text.count("#") <= 1
+}
+
+/// Reads e-mail and web addresses.
+fn Page.address(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    if is_address(word) { .Some(p.either(i, i, read_address(word, false), .Spelled)) } else { .None }
+}
+
+/// Reads a domain after `web` or `site`. Any other words joined by dots are spelled.
+fn Page.domain(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    if !word.contains(".") { return .None }
+    if p.close_behind(i) {
+        let cue = cue_key(p.word(i - 1))
+        if cue == "web" || cue == "site" { return .Some(p.either(i, i, read_address(word, true), .Spelled)) }
+    }
+    for part in word.split(".") {
+        if part == "" { return .None }
+        for c in part.chars() { if is_number_sign(c) || !(is_letter(c) || c == '-') { return .None } }
+    }
+    .Some(p.as_written(i, i, .Spelled))
+}
+
+/// Whether `text` is several words joined by commas. Names among them are not read, because the scanner
+/// cuts such a list only when it knows every member.
+priv fn has_inner_comma(text: str) -> bool { (text.find(",") ?? text.len()) + 1 < text.len() }
+
+/// Reads an approved foreign name with its ending. The longest name wins.
+fn Page.name(p: Page, i: u64) -> Option<Found> {
+    let words = 3u64
+    while words > 0 {
+        words -= 1
+        let end = i + words
+        if !p.has(end) || is_address(p.word(end)) { continue }
+        let source = p.span(i, end)
+        let key = base_of(source)
+        if key.count(" ") != words { continue }
+        let said = foreign_name(key) ?? continue
+        if has_inner_comma(source) { return .None }
+        let (_, suffix) = split_ending(source) ?? return .Some(p.as_written(i, end, .Spelled))
+        if suffix == "" { return .Some(p.found(end, said)) }
+        return .Some(p.either(i, end, with_suffix(said, suffix, false), .Spelled))
+    }
+    .None
+}
+
+/// Reads `&`, hashtags, abbreviations and currencies that stand without an amount.
+fn Page.short_word(p: Page, i: u64) -> Option<Found> {
+    let word = p.word(i)
+    if word == "&" { return .Some(p.found(i, "ve")) }
+    if word.starts_with("#") { return .Some(p.either(i, i, read_hashtag(word), .Spelled)) }
+    if has_inner_comma(word) || is_label(word) && p.has(i + 1) && has_digit(p.word(i + 1)) { return .None }
+    let base = base_of(word)
+    let money = currency(base)
+    let said = match abbreviation(base) { .Some(s) => s, .None => match money { .Some(c) => c.major.clone(), .None => { return .None } } }
+    let (_, suffix) = split_ending(word) ?? return .Some(p.as_written(i, i, .Spelled))
+    if suffix == "" { return .Some(p.found(i, said)) }
+    if money is .Some(c) {
+        let case = case_of(stem_of(c.heard), suffix) ?? return .Some(p.as_written(i, i, .Spelled))
+        let tail = BARE
+        tail.case = .Some(case)
+        tail.put(stem_of(said), mut said)
+        return .Some(p.found(i, said))
+    }
+    .Some(p.either(i, i, read_abbreviation(said, suffix), .Spelled))
+}
+
+/// An abbreviation with a case ending. The last letter of some has two names, and the ending tells which
+/// one was meant: `TCK'ye` is `te ce keye` and `TCK'ya` is `te ce kaya`.
+priv fn read_abbreviation(said: str, suffix: str) -> Option<str> {
+    // Two are written as they are heard, letter by letter, but said in full.
+    let heard = match said { "ve benzeri" => "be", "katma değer vergisi" => "ve", _ => said.clone() }
+    let other = if said.ends_with(" ke") { "${said[..said.len() - 1]}a" } else if said.ends_with(" ka") { "${said[..said.len() - 1]}e" } else if said == "pe de fe" { "pe de ef" } else { "" }
+    let case = case_of(stem_of(heard), suffix)
+    let full = said.clone()
+    if case is .None && other != "" {
+        case = case_of(stem_of(other), suffix)
+        full = other
+    }
+    let tail = BARE
+    tail.case = .Some(case ?? return .None)
+    tail.put(stem_of(full), mut full)
+    .Some(full)
+}
+
+/// `#Süper2026` as `hashtag Süper iki sıfır iki altı`.
+priv fn read_hashtag(text: str) -> Option<str> {
+    if text.len() < 2 { return .None }
+    let out = "hashtag"
+    let word = ""
+    for c in text[1..].chars() {
+        if is_digit(c) {
+            if word != "" { add_word(word, mut out) }
+            word = ""
+            add_word(digit_name(c - 48), mut out)
+        } else if is_letter(c) || c == '_' {
+            word.push_char(std.text.Char(c))
+        } else {
+            return .None
+        }
+    }
+    if word != "" { add_word(word, mut out) }
+    .Some(out)
+}
