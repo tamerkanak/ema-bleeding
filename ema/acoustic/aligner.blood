@@ -1,0 +1,112 @@
+/// Spreads the letters' features over the frames: each frame attends to the letters of its own word
+/// and of the words next to it, and to no others.
+namespace ema
+
+priv const HEADS: u64 = 4
+priv const HEAD_DIM: u64 = 56
+priv const POSITION_SCALE: f32 = 4.0
+
+/// Letter features and a timeline to one conditioning row per frame.
+pub struct Aligner { query: Vec<f32>, key: Packed, value: Packed, out: Packed, scale: f32, spread: Vec<f32> }
+
+fn Aligner.load(mut w: Weights) -> Aligner needs { std.sys.Fs } fails { std.sys.IoError, BadWeights } {
+    // Every frame asks the same question; only its position differs.
+    let ask = w.read("aligner.frame_q", [D])?
+    let query: Vec<f32> = Vec.filled(D, 0.0)
+    Packed.load(mut w, "aligner.q", D, D)?.apply(ask, D, 1, mut query, D)
+    let log_sigma = w.read("aligner.log_sigma", [HEADS])?
+    let weight = w.read("aligner.bias_w", [HEADS])?
+    let log_temp = w.read("aligner.log_temp", [1])?[0]
+    Aligner {
+        query,
+        key: Packed.load(mut w, "aligner.k", D, D)?,
+        value: Packed.load(mut w, "aligner.v", D, D)?,
+        out: Packed.load(mut w, "aligner.o", D, D)?,
+        scale: std.f32.exp(log_temp) / std.f32.sqrt(HEAD_DIM.to_f32()),
+        // How fast a head's attention falls off with the squared distance in letters.
+        spread: [weight[h] / (2.0 * std.f32.exp(log_sigma[h]) * std.f32.exp(log_sigma[h])) for h in 0..HEADS],
+    }
+}
+
+/// The conditioning rows, `[frames][D]`.
+pub fn Aligner.run(m: Aligner, h: [f32], dur: [f32], words: Words, frames: Timeline) -> Vec<f32>
+    requires h.len() == dur.len() * D && dur.len() == words.of.len()
+{
+    let n = dur.len()
+    let letter_at = letter_positions(dur, words)
+    let frame_at: Vec<f32> = []
+    for t in 0..frames.word.len() {
+        let w = frames.word[t]
+        frame_at.push(words.start[w].to_f32() + frames.place[t] * words.letters[w].to_f32())
+    }
+    let raw: Vec<f32> = Vec.filled(n * D, 0.0)
+    m.key.apply(h, D, n, mut raw, D)
+    let turns = Rope.new([p * POSITION_SCALE for p in letter_at], HEAD_DIM)
+    let key: Vec<f32> = Vec.filled(n * D, 0.0)
+    for i in 0..n * HEADS {
+        let at = i * HEAD_DIM
+        turns.turn(i / HEADS, raw.view_of()[at..at + HEAD_DIM], mut key.items.slice_mut(at, at + HEAD_DIM))
+    }
+    let value: Vec<f32> = Vec.filled(n * D, 0.0)
+    m.value.apply(h, D, n, mut value, D)
+
+    let mixed: Vec<f32> = Vec.filled(frame_at.len() * D, 0.0)
+    let asks = Rope.new([p * POSITION_SCALE for p in frame_at], HEAD_DIM)
+    let query: Vec<f32> = Vec.filled(HEAD_DIM, 0.0)
+    let score: Vec<f32> = []
+    for t in 0..frame_at.len() {
+        let w = frames.word[t]
+        let from = words.start[if w > 0 { w - 1 } else { 0 }]
+        let to = if w + 2 < words.start.len() { words.start[w + 2] } else { n }
+        for k in 0..HEADS {
+            let at = k * HEAD_DIM
+            asks.turn(t, m.query.view_of()[at..at + HEAD_DIM], mut query)
+            score.clear()
+            let top: f32 = -1.0e30
+            for i in from..to {
+                let far = frame_at[t] - letter_at[i]
+                let s = dot(query, key.view_of()[i * D + at..i * D + at + HEAD_DIM]) * m.scale - m.spread[k] * far * far
+                top = std.f32.max(top, s)
+                score.push(s)
+            }
+            let sum: f32 = 0.0
+            for i in 0..score.len() {
+                score[i] = std.f32.exp(score[i] - top)
+                sum = sum + score[i]
+            }
+            for i in from..to {
+                axpy(
+                    score[i - from] / sum, value.view_of()[i * D + at..i * D + at + HEAD_DIM],
+                    mut mixed.items.slice_mut(t * D + at, t * D + at + HEAD_DIM),
+                )
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.filled(mixed.len(), 0.0)
+    m.out.apply(mixed, D, frame_at.len(), mut out, D)
+    out
+}
+
+/// Where the middle of each letter lies, counted in letters: the first letter of the word, plus the
+/// share of the word's duration that has passed times the word's length.
+priv fn letter_positions(dur: [f32], words: Words) -> Vec<f32> {
+    let total: Vec<f32> = Vec.filled(words.start.len(), 0.0)
+    let before: Vec<f32> = Vec.filled(words.start.len(), 0.0)
+    let done: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 0..dur.len() {
+        let c = std.f32.max(dur[i], 0.0001)
+        let w = words.of[i]
+        if words.start[w] == i { before[w] = sum }
+        total[w] = total[w] + c
+        sum = sum + c
+        done.push(sum)
+    }
+    let out: Vec<f32> = []
+    for i in 0..dur.len() {
+        let w = words.of[i]
+        let place = (done[i] - before[w] - 0.5 * std.f32.max(dur[i], 0.0001)) / total[w]
+        out.push(words.start[w].to_f32() + std.f32.clamp(place, 0.0, 1.0) * words.letters[w].to_f32())
+    }
+    out
+}

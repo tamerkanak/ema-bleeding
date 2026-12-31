@@ -1,0 +1,51 @@
+/// From letters and their durations to a frame timeline: which word each of the 25 frames per second
+/// belongs to, and how far into that word it lies.
+namespace ema
+
+/// Frames per second.
+pub const FRAME_RATE: u64 = 25
+priv const MAX_WORD_FRAMES: f32 = 250.0
+priv const MAX_FRAMES: u64 = 3000
+
+/// The word structure of a piece of text. A word owns the space after it.
+pub struct Words { of: Vec<u64>, start: Vec<u64>, letters: Vec<u64> }
+
+/// The word and the position inside it, from 0 up to 1, of every frame.
+pub struct Timeline { pub word: Vec<u64>, pub place: Vec<f32> }
+
+/// Splits letters into words. `space[i]` says whether letter `i` is a space.
+pub fn Words.new(space: [bool]) -> Words {
+    let of: Vec<u64> = []
+    let start: Vec<u64> = [0]
+    let begun = false
+    for i in 0..space.len() {
+        // Spaces ahead of the first word belong to it.
+        if begun && !space[i] && space[i - 1] { start.push(i) }
+        begun = begun || !space[i]
+        of.push(start.len() - 1)
+    }
+    let letters: Vec<u64> = Vec.filled(start.len(), 0)
+    for w in of { letters[w] += 1 }
+    Words { of, start, letters }
+}
+
+/// Lays out the frames: every word gets its letters' total duration, rounded, and at least one frame.
+pub fn Timeline.new(words: Words, dur: [f32]) -> Timeline requires dur.len() == words.of.len() {
+    let total: Vec<f32> = Vec.filled(words.start.len(), 0.0)
+    for i in 0..dur.len() { total[words.of[i]] = total[words.of[i]] + dur[i] }
+    let word: Vec<u64> = []
+    let place: Vec<f32> = []
+    for w in 0..total.len() {
+        let n = std.f32.clamp(std.f32.round_ties_even(total[w]), 1.0, MAX_WORD_FRAMES).to_u64()
+        for k in 0..n {
+            if word.len() < MAX_FRAMES {
+                word.push(w)
+                place.push((k.to_f64() / n.to_f64()).to_f32())
+            }
+        }
+    }
+    Timeline { word, place }
+}
+
+/// Frames in all.
+pub fn Timeline.frames(t: Timeline) -> u64 { t.word.len() }
