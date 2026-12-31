@@ -1,0 +1,88 @@
+/// A block of audio features, and the plain passes over it.
+namespace ema
+
+/// Rows of channels in `lanes` runs, each row `width` floats wide. Layers with many channels keep them
+/// side by side in one lane; layers with few give every channel a lane of its own.
+struct Grid { lanes: u64, width: u64, cap: u64, v: Vec<f32> }
+
+fn Grid.new() -> Grid { Grid { lanes: 0, width: 0, cap: 0, v: [] } }
+
+/// Lays the grid out anew for up to `cap` rows. What it held is lost.
+fn Grid.shape(mut g: Grid, lanes: u64, width: u64, cap: u64) {
+    g.lanes = lanes
+    g.width = width
+    g.cap = cap
+    let size = lanes * width * cap
+    if g.v.len() < size { g.v = Vec.filled(size, 0.0) }
+}
+
+/// Where row `row` of a lane starts.
+@inline
+fn Grid.at(g: Grid, lane: u64, row: u64) -> u64 { (lane * g.cap + row) * g.width }
+
+/// Rows `from..from + n` of one lane.
+@inline
+fn Grid.rows(g: Grid, lane: u64, from: u64, n: u64) -> [f32] requires from + n <= g.cap {
+    let at = g.at(lane, from)
+    g.v.view_of()[at..at + n * g.width]
+}
+
+/// Sets rows `from..to` to zero.
+fn Grid.clear(mut g: Grid, from: u64, to: u64) requires to <= g.cap {
+    if from < to {
+        for lane in 0..g.lanes {
+            let (a, b) = (g.at(lane, from), g.at(lane, to))
+            std.slice.fill(mut g.v.items.slice_mut(a, b), 0.0)
+        }
+    }
+}
+
+/// Copies `n` rows of `src`, from row `from`, to row `to` of `dst`.
+fn copy_rows(src: Grid, from: u64, n: u64, mut dst: Grid, to: u64)
+    requires src.lanes == dst.lanes && src.width == dst.width && from + n <= src.cap && to + n <= dst.cap
+{
+    for lane in 0..src.lanes {
+        let at = dst.at(lane, to)
+        std.slice.copy_from(mut dst.v.items.slice_mut(at, at + n * src.width), src.rows(lane, from, n))
+    }
+}
+
+/// Moves rows `from..to` to the top.
+fn Grid.shift(mut g: Grid, from: u64, to: u64) {
+    if from > 0 && from < to {
+        for lane in 0..g.lanes {
+            let (at, src, count) = (g.at(lane, 0), g.at(lane, from), (to - from) * g.width)
+            g.v.copy_within(at, src, count)
+        }
+    }
+}
+
+/// `y = a + b`.
+fn sum_into(a: [f32], b: [f32], mut y: [f32]) requires b.len() == a.len() && y.len() == a.len() {
+    let blocks = a.len() / 8
+    for i in 0..blocks {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(a, i * 8) + std.simd.f32x8.load_slice(b, i * 8), mut y, i * 8)
+    }
+    for i in blocks * 8..a.len() { y[i] = a[i] + b[i] }
+}
+
+/// `y += a`.
+fn add_into(a: [f32], mut y: [f32]) requires y.len() == a.len() {
+    let blocks = a.len() / 8
+    for i in 0..blocks {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, i * 8) + std.simd.f32x8.load_slice(a, i * 8), mut y, i * 8)
+    }
+    for i in blocks * 8..a.len() { y[i] = y[i] + a[i] }
+}
+
+/// `y = leaky(a / share)`.
+fn soften(a: [f32], share: f32, slope: f32, mut y: [f32]) requires y.len() == a.len() {
+    let blocks = a.len() / 8
+    let d = std.simd.f32x8.splat(share)
+    let g = std.simd.f32x8.splat(slope)
+    for i in 0..blocks { std.simd.f32x8.store_slice(leaky(std.simd.f32x8.load_slice(a, i * 8) / d, g), mut y, i * 8) }
+    for i in blocks * 8..a.len() {
+        let v = a[i] / share
+        y[i] = std.f32.max(v, v * slope)
+    }
+}

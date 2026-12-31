@@ -1,0 +1,174 @@
+/// Latents to sound: a convolution, six stages that raise the rate from 25 to 48,000 rows per second,
+/// and one last filter.
+///
+/// Any run of frames can be decoded by itself. Each layer then starts exactly as many rows early as
+/// the layers after it look back, so the samples are those of decoding the whole piece at once, and
+/// pieces of a sentence can be handed to different threads.
+namespace ema
+
+/// Samples per second.
+pub const SAMPLE_RATE: u64 = 48000
+/// Samples per frame.
+pub const HOP: u64 = 1920
+priv const STAGES: u64 = 6
+priv const CHANNELS: u64 = 256
+priv const EDGE: u64 = 3
+
+/// The weights of the decoder.
+pub struct Decoder { pre: Packed, stages: Vec<StageWeights>, post: Planar }
+
+/// One thread's working state.
+pub struct DecoderState { feeds: Vec<Feed>, stages: Vec<Stage>, room: Room }
+
+/// A state ready for its first run.
+pub fn DecoderState.new() -> DecoderState {
+    DecoderState {
+        feeds: [Feed { g: Grid.new(), rows: 0, due: 0 } for _ in 0..STAGES + 1],
+        stages: [Stage.new() for _ in 0..STAGES], room: Room.new(),
+    }
+}
+
+fn Decoder.load(mut w: Weights) -> Decoder needs { std.sys.Fs } fails { std.sys.IoError, BadWeights } {
+    let rates: [u64; 6] = [8, 6, 5, 2, 2, 2]
+    let chunks: [u64; 6] = [30, 40, 48, 120, 240, 480]
+    let stages: Vec<StageWeights> = []
+    for i in 0..STAGES {
+        let (rate, c_in, c) = (rates[i], CHANNELS >> i, CHANNELS >> (i + 1))
+        let units: Vec<UnitWeights> = []
+        for branch in 0..3 {
+            let block = "decoder.blocks.${i * 3 + branch}"
+            let taps = [3u64, 5, 9][branch]
+            for d in 0..3 {
+                units.push(UnitWeights {
+                    first: Conv.load(mut w, "$block.convs1.$d", c, taps, 2 * d + 1)?,
+                    second: Conv.load(mut w, "$block.convs2.$d", c, taps, 1)?,
+                })
+            }
+        }
+        stages.push(StageWeights {
+            rate, c_out: c, chunk: chunks[i], slope: if i + 1 < STAGES { SLOPE } else { 0.01 },
+            rise: Rise.load(mut w, "decoder.ups.$i", rate, c_in, c)?, units,
+        })
+    }
+    Decoder {
+        pre: Packed.load_conv(mut w, "decoder.pre", 7, LATENT, CHANNELS)?, stages,
+        post: Planar.new(w.read("decoder.post.weight", [7, 4, 1])?, w.read("decoder.post.bias", [1])?, 4, 1, 7, 1),
+    }
+}
+
+priv fn Conv.load(mut w: Weights, name: str, c: u64, taps: u64, dilation: u64) -> Conv
+    needs { std.sys.Fs } fails { std.sys.IoError, BadWeights }
+{
+    let kernel = w.read("$name.weight", [taps, c, c])?
+    let bias = w.read("$name.bias", [c])?
+    if c >= PANEL { .Wide { t: Toom.new(kernel, bias, c, taps, dilation) } } else { .Narrow { p: Planar.new(kernel, bias, c, c, taps, dilation) } }
+}
+
+/// Lays a transposed convolution out as a product: row `i` of the input and the one before it make
+/// the `rate` output rows of block `i`.
+priv fn Rise.load(mut w: Weights, name: str, rate: u64, c_in: u64, c_out: u64) -> Rise
+    needs { std.sys.Fs } fails { std.sys.IoError, BadWeights }
+{
+    let kernel = w.read("$name.weight", [2 * rate, c_in, c_out])?
+    let bias = w.read("$name.bias", [c_out])?
+    let out = rate * c_out
+    let joined: Vec<f32> = Vec.filled(2 * c_in * out, 0.0)
+    for before in 0..2 {
+        for j in 0..rate {
+            for i in 0..c_in {
+                // The earlier row meets the second half of the kernel.
+                let from = (((1 - before) * rate + j) * c_in + i) * c_out
+                let to = (before * c_in + i) * out + j * c_out
+                for o in 0..c_out { joined[to + o] = kernel[from + o] }
+            }
+        }
+    }
+    let every: Vec<f32> = [bias[o % c_out] for o in 0..out]
+    if c_in >= PANEL { .Wide { m: Packed.new(joined, every, 2 * c_in, out) } } else { .Narrow { p: Planar.new(joined, every, c_in, out, 2, 1) } }
+}
+
+/// The samples of frames `from..to` of the piece whose latents are `z`.
+pub fn Decoder.run(d: Decoder, mut s: DecoderState, z: [f32], from: u64, to: u64, mut out: [f32])
+    requires z.len() % LATENT == 0 && from < to && to <= z.len() / LATENT && out.len() == (to - from) * HOP
+{
+    d.start(mut s, z, from, to)
+    let at: u64 = 0
+    while at < out.len() {
+        // The stage furthest along that has a whole push to do goes first, so little ever waits.
+        let i = STAGES
+        let blocks: u64 = 0
+        while i > 0 && blocks == 0 {
+            i -= 1
+            if s.feeds[STAGES].rows > 2 * EDGE { break }
+            blocks = s.stages[i].ready(d.stages[i], s.feeds[i])
+        }
+        if blocks == 0 {
+            at += d.finish(mut s, mut out[at..])
+        } else {
+            s.stages[i].push(d.stages[i], blocks, mut s.feeds[i], mut s.room)
+            s.stages[i].emit(d.stages[i], mut s.feeds[i + 1])
+        }
+    }
+}
+
+/// Works out, from the last layer back to the first, which rows each layer has to make, and runs the
+/// first convolution.
+priv fn Decoder.start(d: Decoder, mut s: DecoderState, z: [f32], from: u64, to: u64) {
+    let frames = z.len() / LATENT
+    let len: Vec<u64> = [frames]
+    s.feeds[0].g.shape(1, CHANNELS, to - from + 64)
+    for i in 0..STAGES {
+        let w = d.stages[i]
+        len.push(w.length(len[i]))
+        let (lanes, width) = layout(w.c_out)
+        let chunk = if i + 1 < STAGES { d.stages[i + 1].chunk } else { 0 }
+        s.feeds[i + 1].g.shape(lanes, width, chunk + w.span() + 256)
+    }
+    let (a, b) = (from * HOP, to * HOP)
+    let (x0, x1) = (a.saturating_sub(EDGE), b + EDGE)
+    let ahead = EDGE - (a - x0)
+    s.feeds[STAGES].rows = ahead
+    s.feeds[STAGES].due = x1 - x0
+    s.feeds[STAGES].g.clear(0, ahead)
+    for step in 0..STAGES {
+        let i = STAGES - 1 - step
+        let (y0, y1) = s.stages[i].reset(d.stages[i], len[i], len[i + 1], x0, x1, mut s.feeds[i])
+        x0 = y0
+        x1 = y1
+    }
+    // Rows outside the piece are zero.
+    let n = x1 - x0
+    let window: Vec<f32> = Vec.filled((n + 2 * EDGE) * LATENT, 0.0)
+    for r in 0..n + 2 * EDGE {
+        if x0 + r >= EDGE && x0 + r - EDGE < frames {
+            let row = (x0 + r - EDGE) * LATENT
+            std.slice.copy_from(mut window.items.slice_mut(r * LATENT, (r + 1) * LATENT), z[row..row + LATENT])
+        }
+    }
+    let y: Vec<f32> = Vec.filled(n * CHANNELS, 0.0)
+    d.pre.apply(window, LATENT, n, mut y, CHANNELS)
+    let to_row = s.feeds[0].rows * CHANNELS
+    soften(y, 1.0, SLOPE, mut s.feeds[0].g.v.items.slice_mut(to_row, to_row + y.len()))
+    s.feeds[0].rows += n
+    s.feeds[0].due -= n
+}
+
+/// The last filter over everything that has arrived. Returns the samples written.
+priv fn Decoder.finish(d: Decoder, mut s: DecoderState, mut out: [f32]) -> u64 {
+    let rows = s.feeds[STAGES].rows
+    let n = std.num.min(rows - 2 * EDGE, out.len())
+    let whole = (n + RUN - 1) / RUN * RUN
+    s.room.a.shape(4, 1, whole)
+    d.post.run(s.feeds[STAGES].g.v, s.feeds[STAGES].g.cap, n, mut s.room.a.v, whole)
+    squash(s.room.a.rows(0, 0, n), mut out[0..n])
+    s.feeds[STAGES].g.shift(n, rows)
+    s.feeds[STAGES].rows = rows - n
+    n
+}
+
+/// `y = tanh(x)`.
+priv fn squash(x: [f32], mut y: [f32]) requires y.len() == x.len() {
+    let blocks = x.len() / 8
+    for i in 0..blocks { std.simd.f32x8.store_slice(tanh8(std.simd.f32x8.load_slice(x, i * 8)), mut y, i * 8) }
+    for i in blocks * 8..x.len() { y[i] = std.f32.tanh(x[i]) }
+}

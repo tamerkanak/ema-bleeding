@@ -1,0 +1,224 @@
+/// One of the decoder's six stages: a transposed convolution raises the rate, then three branches of
+/// residual units with different kernels run side by side and are averaged.
+namespace ema
+
+priv const BRANCHES: u64 = 3
+priv const DEPTH: u64 = 3
+/// More rows than the slowest branch can trail behind the input, unfinished tiles included.
+priv const SLACK: u64 = 256
+
+/// The transposed convolution. Every output row depends on two neighbouring input rows.
+enum Rise { Wide { m: Packed }, Narrow { p: Planar } }
+
+struct StageWeights {
+    rate: u64, c_out: u64,
+    /// Input rows taken at a time.
+    chunk: u64,
+    /// Slope of the rectifier in front of whatever follows the stage.
+    slope: f32,
+    rise: Rise,
+    /// Three units for each branch.
+    units: Vec<UnitWeights>,
+}
+
+/// Rows on their way into a stage.
+struct Feed { g: Grid, rows: u64, due: u64 }
+
+/// What a stage remembers between pushes.
+struct Stage {
+    units: Vec<Unit>,
+    x: Grid, x_rows: u64, x_due: u64,
+    /// The branches' sum, and how many of its rows each branch has added to.
+    sum: Grid, done: [u64; 3], top: u64,
+    /// Output blocks still to make, and rows of the first one that lie before the signal.
+    blocks: u64, drop: u64,
+}
+
+/// Room for one push, shared by all stages.
+struct Room { x: Grid, a: Grid, b: Grid, conv: ConvRoom }
+
+fn Room.new() -> Room {
+    Room {
+        x: Grid.new(), a: Grid.new(), b: Grid.new(),
+        conv: ConvRoom { mid: Grid.new(), out: Grid.new(), soft: Grid.new(), toom: ToomRoom.new() },
+    }
+}
+
+fn Stage.new() -> Stage {
+    Stage {
+        units: [Unit.new() for _ in 0..BRANCHES * DEPTH], x: Grid.new(), x_rows: 0, x_due: 0,
+        sum: Grid.new(), done: [0; 3], top: 0, blocks: 0, drop: 0,
+    }
+}
+
+/// How the channels of a stage's output are laid out: `(lanes, width)`.
+fn layout(channels: u64) -> (u64, u64) { if channels >= PANEL { (1, channels) } else { (channels, 1) } }
+
+/// Rows of output a push starts with.
+fn StageWeights.span(w: StageWeights) -> u64 { w.chunk * w.rate }
+
+/// Length of a stage's output for `n` rows of input.
+fn StageWeights.length(w: StageWeights, n: u64) -> u64 { n * w.rate + w.rate % 2 }
+
+/// Prepares the stage to make rows `from..to` of its output, which is `len` rows long. Returns the rows
+/// of input that takes, out of `len_in`.
+fn Stage.reset(mut s: Stage, w: StageWeights, len_in: u64, len: u64, from: u64, to: u64, mut feed: Feed) -> (u64, u64) {
+    let (lanes, width) = layout(w.c_out)
+    // The branches share their input. It starts where the widest one does; positions are counted from
+    // eight rows before the signal, because that start may lie ahead of it.
+    let (first, last, base): (u64, u64, u64) = (std.u64.MAX, 0, std.u64.MAX)
+    let starts: [(u64, u64); 3] = [(0, 0); 3]
+    for branch in 0..BRANCHES {
+        let (a, b) = (from, to)
+        for step in 0..DEPTH {
+            let k = branch * DEPTH + DEPTH - 1 - step
+            let (x0, x1) = s.units[k].reset(w.units[k], lanes, width, len, a, b)
+            if step == DEPTH - 1 {
+                let start = x0 + 8 - s.units[k].x_rows
+                starts[branch] = (start, a)
+                first = std.num.min(first, x0)
+                last = std.num.max(last, x1)
+                base = std.num.min(base, start)
+            }
+            a = x0
+            b = x1
+        }
+    }
+    for branch in 0..BRANCHES {
+        let (start, out) = starts[branch]
+        s.units[branch * DEPTH].first.lead = start - base
+        s.units[branch * DEPTH].skip = out + 8 - base
+    }
+    s.x.shape(lanes, width, SLACK)
+    s.x_rows = first + 8 - base
+    s.x_due = last - first
+    let zeros = s.x_rows
+    s.x.clear(0, zeros)
+    s.sum.shape(lanes, width, w.span() + SLACK)
+    s.done = [0; 3]
+    s.top = 0
+
+    let pad = w.rate / 2
+    let (b0, b1) = ((first + pad) / w.rate, (last - 1 + pad) / w.rate)
+    s.drop = first + pad - b0 * w.rate
+    s.blocks = b1 - b0 + 1
+    let (in0, in1) = (b0.saturating_sub(1), std.num.min(len_in, b1 + 1))
+    feed.rows = if b0 == 0 { 1 } else { 0 }
+    feed.due = in1 - in0
+    let ahead = feed.rows
+    feed.g.clear(0, ahead)
+    (in0, in1)
+}
+
+/// Blocks the stage can make now, or zero to wait for more input.
+fn Stage.ready(s: Stage, w: StageWeights, feed: Feed) -> u64 {
+    let have = feed.rows.saturating_sub(1)
+    if feed.due == 0 { std.num.min(s.blocks, w.chunk) } else if have >= w.chunk { w.chunk } else { 0 }
+}
+
+/// Takes `blocks` rows from the feed and runs them through the stage. The rows of output that come of
+/// it join `next`.
+fn Stage.push(mut s: Stage, w: StageWeights, blocks: u64, mut feed: Feed, mut room: Room) {
+    let (lanes, width) = layout(w.c_out)
+    let cap = w.span() + SLACK
+    room.x.shape(lanes, width, cap)
+    // Past the end of the signal the transposed convolution reads one more row, of zeros.
+    if feed.rows == blocks { feed.g.clear(blocks, blocks + 1) }
+    let fresh = std.num.min(blocks * w.rate - s.drop, s.x_due)
+    w.rise.run(feed.g, w.rate, w.c_out, blocks, s.drop, fresh, mut room.x, s.x_rows, mut room.a)
+    let left = feed.rows.saturating_sub(blocks)
+    feed.g.shift(blocks, blocks + left)
+    feed.rows = left
+    s.blocks -= blocks
+    s.drop = 0
+    copy_rows(s.x, 0, s.x_rows, mut room.x, 0)
+    s.x_due -= fresh
+    let have = s.x_rows + fresh
+    let ended = s.x_due == 0
+
+    room.a.shape(lanes, width, cap)
+    room.b.shape(lanes, width, cap)
+    let oldest = have
+    for branch in 0..BRANCHES {
+        let k = branch * DEPTH
+        let at = s.units[k + 1].x_rows
+        let n = s.units[k].push(w.units[k], mut room.x, have, ended, mut room.a, at, mut room.conv)
+        if !s.units[k].done() { oldest = std.num.min(oldest, s.units[k].oldest()) }
+        let held = at + n
+        let over = s.units[k].done()
+        for j in k + 1..k + DEPTH {
+            let kept = s.units[j].x_rows
+            copy_rows(s.units[j].x, 0, kept, mut room.a, 0)
+            let to = if j + 1 < k + DEPTH { s.units[j + 1].x_rows } else { 0 }
+            let made = s.units[j].push(w.units[j], mut room.a, held, over, mut room.b, to, mut room.conv)
+            s.units[j].keep(room.a, held)
+            over = s.units[j].done()
+            held = to + made
+            std.mem.swap(mut room.a, mut room.b)
+        }
+        s.add(branch, room.a, held)
+    }
+    for branch in 0..BRANCHES { s.units[branch * DEPTH].rebase(oldest) }
+    s.x_rows = have - oldest
+    copy_rows(room.x, oldest, s.x_rows, mut s.x, 0)
+}
+
+/// Adds `n` rows a branch has made to the sum.
+priv fn Stage.add(mut s: Stage, branch: u64, x: Grid, n: u64) {
+    let from = s.done[branch]
+    // Rows another branch has reached before hold a sum already; the rest start one.
+    let both = std.num.min(n, s.top.saturating_sub(from))
+    for lane in 0..x.lanes {
+        let at = s.sum.at(lane, from)
+        let middle = at + both * x.width
+        add_into(x.rows(lane, 0, both), mut s.sum.v.items.slice_mut(at, middle))
+        std.slice.copy_from(mut s.sum.v.items.slice_mut(middle, at + n * x.width), x.rows(lane, both, n - both))
+    }
+    s.done[branch] = from + n
+    s.top = std.num.max(s.top, from + n)
+}
+
+/// Moves the rows all branches have added to on to `next`, averaged and rectified.
+fn Stage.emit(mut s: Stage, w: StageWeights, mut next: Feed) {
+    let n = std.num.min(s.done[0], std.num.min(s.done[1], s.done[2]))
+    for lane in 0..s.sum.lanes {
+        let at = next.g.at(lane, next.rows)
+        soften(s.sum.rows(lane, 0, n), 3.0, w.slope, mut next.g.v.items.slice_mut(at, at + n * s.sum.width))
+    }
+    next.rows += n
+    next.due -= n
+    let top = s.top
+    s.sum.shift(n, top)
+    s.top -= n
+    for b in 0..BRANCHES { s.done[b] -= n }
+}
+
+/// Rows `drop..drop + n` of the `blocks` blocks made from the rows of `x`, written to `y` from row `to` on.
+priv fn Rise.run(r: Rise, x: Grid, rate: u64, c_out: u64, blocks: u64, drop: u64, n: u64, mut y: Grid, to: u64, mut tmp: Grid) {
+    match r {
+        .Wide { m } => {
+            tmp.shape(1, c_out, blocks * rate)
+            m.apply(x.v, x.width, blocks, mut tmp.v, rate * c_out)
+            if y.lanes == 1 {
+                copy_rows(tmp, drop, n, mut y, to)
+            } else {
+                for lane in 0..y.lanes {
+                    let at = y.at(lane, to)
+                    for i in 0..n { y.v[at + i] = tmp.v[(drop + i) * c_out + lane] }
+                }
+            }
+        },
+        .Narrow { p } => {
+            // One run of samples for each phase of each channel, then the phases take turns.
+            tmp.shape(rate * c_out, 1, (blocks + RUN - 1) / RUN * RUN)
+            p.run(x.v, x.cap, blocks, mut tmp.v, tmp.cap)
+            for lane in 0..y.lanes {
+                let at = y.at(lane, to)
+                for i in 0..n {
+                    let k = drop + i
+                    y.v[at + i] = tmp.v[(k % rate * c_out + lane) * tmp.cap + k / rate]
+                }
+            }
+        },
+    }
+}

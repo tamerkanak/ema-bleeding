@@ -1,0 +1,136 @@
+/// One residual unit of the decoder, fed a few rows at a time.
+///
+/// A convolution looks at rows on both sides of the one it makes, so its output trails its input. A
+/// unit keeps the rows that later outputs still need and nothing else, which is what lets the whole
+/// decoder run inside the processor's cache.
+namespace ema
+
+/// Slope of the leaky rectifier in front of almost every convolution.
+const SLOPE: f32 = 0.1
+/// Rows a unit may have to keep between two pushes: the widest reach, and an unfinished tile.
+priv const KEEP: u64 = 72
+
+/// A convolution of the leaky rectification of its input.
+enum Conv { Wide { t: Toom }, Narrow { p: Planar } }
+
+/// The two convolutions of a residual unit.
+struct UnitWeights { first: Conv, second: Conv }
+
+/// Room shared by all convolutions.
+struct ConvRoom { mid: Grid, out: Grid, soft: Grid, toom: ToomRoom }
+
+/// How far a convolution has come: the row of its input that holds the first tap of its next output,
+/// and the outputs still to make.
+@derive(Copy) struct Cursor { lead: u64, left: u64 }
+
+/// The state of a unit between pushes.
+struct Unit { x: Grid, x_rows: u64, y: Grid, y_rows: u64, first: Cursor, second: Cursor, skip: u64 }
+
+fn Conv.reach(c: Conv) -> u64 {
+    match c { .Wide { t } => t.reach(), .Narrow { p } => p.reach() }
+}
+
+/// How many of its remaining outputs a convolution can make from the first `have` rows of `x`. With
+/// all its input there it makes the rest, reading zeros past the end.
+priv fn Conv.ready(c: Conv, at: Cursor, mut x: Grid, have: u64, ended: bool) -> u64 {
+    let first = at.lead + c.reach()
+    let grain = match c { .Wide { t } => t.grain(), .Narrow { .. } => 1 }
+    if at.left == 0 {
+        0
+    } else if ended || have >= first + at.left {
+        x.clear(have, first + (at.left + grain - 1) / grain * grain)
+        at.left
+    } else if have <= first {
+        0
+    } else {
+        (have - first) / grain * grain
+    }
+}
+
+/// Makes `n` rows of output from row `to` of `y` on. The first tap of the first is row `lead` of `x`.
+priv fn Conv.run(c: Conv, x: Grid, lead: u64, n: u64, mut y: Grid, to: u64, mut soft: Grid, mut toom: ToomRoom) {
+    match c {
+        .Wide { t } => {
+            let rows = (n + t.grain() - 1) / t.grain() * t.grain()
+            let at = y.at(0, to)
+            t.run(x.rows(0, lead, rows + t.reach()), SLOPE, rows, mut y.v.items.slice_mut(at, at + rows * y.width), mut toom)
+        },
+        .Narrow { p } => {
+            let rows = (n + RUN - 1) / RUN * RUN
+            soft.shape(x.lanes, 1, rows + p.reach())
+            for lane in 0..x.lanes {
+                let at = soft.at(lane, 0)
+                soften(x.rows(lane, lead, rows + p.reach()), 1.0, SLOPE, mut soft.v.items.slice_mut(at, at + rows + p.reach()))
+            }
+            let end = y.v.len()
+            p.run(soft.v, soft.cap, n, mut y.v.items.slice_mut(to, end), y.cap)
+        },
+    }
+}
+
+fn Unit.new() -> Unit {
+    let none = Cursor { lead: 0, left: 0 }
+    Unit { x: Grid.new(), x_rows: 0, y: Grid.new(), y_rows: 0, first: none, second: none, skip: 0 }
+}
+
+/// Prepares the unit to make rows `from..to` of an output `len` rows long. Returns the rows of input
+/// that takes. Rows outside the signal count as zero.
+fn Unit.reset(mut u: Unit, w: UnitWeights, lanes: u64, width: u64, len: u64, from: u64, to: u64) -> (u64, u64) {
+    let (near, far) = (w.second.reach() / 2, w.first.reach() / 2)
+    let (y0, y1) = (from.saturating_sub(near), std.num.min(len, to + near))
+    let (x0, x1) = (y0.saturating_sub(far), std.num.min(len, y1 + far))
+    u.x.shape(lanes, width, KEEP)
+    u.y.shape(lanes, width, KEEP)
+    u.second = Cursor { lead: 0, left: to - from }
+    u.first = Cursor { lead: 0, left: y1 - y0 }
+    u.y_rows = near - (from - y0)
+    u.x_rows = far - (y0 - x0)
+    u.skip = from + far - y0
+    let (zeros_x, zeros_y) = (u.x_rows, u.y_rows)
+    u.x.clear(0, zeros_x)
+    u.y.clear(0, zeros_y)
+    (x0, x1)
+}
+
+/// Whether the unit has made everything it was asked for.
+fn Unit.done(u: Unit) -> bool { u.second.left == 0 }
+
+/// Takes in the first `have` rows of `x`, what was kept and what is new, and writes the rows of output
+/// they allow to `out` from row `to` on. Returns how many.
+fn Unit.push(mut u: Unit, w: UnitWeights, mut x: Grid, have: u64, ended: bool, mut out: Grid, to: u64, mut room: ConvRoom) -> u64 {
+    room.mid.shape(x.lanes, x.width, x.cap)
+    room.out.shape(x.lanes, x.width, x.cap)
+    copy_rows(u.y, 0, u.y_rows, mut room.mid, 0)
+    let made = w.first.ready(u.first, mut x, have, ended)
+    if made > 0 { w.first.run(x, u.first.lead, made, mut room.mid, u.y_rows, mut room.soft, mut room.toom) }
+    u.first = Cursor { lead: u.first.lead + made, left: u.first.left - made }
+    let held = u.y_rows + made
+    let n = w.second.ready(u.second, mut room.mid, held, u.first.left == 0)
+    if n > 0 { w.second.run(room.mid, 0, n, mut room.out, 0, mut room.soft, mut room.toom) }
+    for lane in 0..x.lanes {
+        let at = out.at(lane, to)
+        sum_into(room.out.rows(lane, 0, n), x.rows(lane, u.skip, n), mut out.v.items.slice_mut(at, at + n * x.width))
+    }
+    u.skip += n
+    u.second.left -= n
+    u.y_rows = if u.second.left == 0 { 0 } else { held - n }
+    copy_rows(room.mid, n, u.y_rows, mut u.y, 0)
+    n
+}
+
+/// The first row of the input that the unit still needs.
+fn Unit.oldest(u: Unit) -> u64 { if u.first.left == 0 { u.skip } else { std.num.min(u.skip, u.first.lead) } }
+
+/// Counts the input from row `from` on.
+fn Unit.rebase(mut u: Unit, from: u64) {
+    u.skip = u.skip.saturating_sub(from)
+    u.first.lead = u.first.lead.saturating_sub(from)
+}
+
+/// Keeps what later outputs need of the first `have` rows of `x`.
+fn Unit.keep(mut u: Unit, x: Grid, have: u64) {
+    let from = if u.done() { have } else { u.oldest() }
+    u.x_rows = have - from
+    copy_rows(x, from, u.x_rows, mut u.x, 0)
+    u.rebase(from)
+}
