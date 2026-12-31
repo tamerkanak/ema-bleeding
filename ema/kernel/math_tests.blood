@@ -1,0 +1,28 @@
+namespace ema
+
+/// The largest error of `got` against `want` at 4,000 points from `lo` to `hi`, relative to values above one.
+fn worst(lo: f64, hi: f64, got: simd<f32, 8> -> simd<f32, 8>, want: f64 -> f64) -> f64 {
+    let gap: f64 = 0.0
+    for i in 0..500 {
+        let at: [f32; 8] = [0.0; 8]
+        for k in 0..8 { at[k] = (lo + (hi - lo) * (i * 8 + k).to_f64() / 3999.0).to_f32() }
+        let y = std.simd.f32x8.to_array(got(std.simd.f32x8.from_array(at)))
+        for k in 0..8 {
+            let w = want(at[k].to_f64())
+            gap = std.f64.max(gap, std.f64.abs(y[k].to_f64() - w) / std.f64.max(1.0, std.f64.abs(w)))
+        }
+    }
+    gap
+}
+
+test "the elementary functions are accurate over the range the model uses" {
+    assert worst(-80.0, 0.0, { x => exp8(x) }, { x => std.f64.exp(x) }) < 0.00000012
+    assert worst(0.0, 80.0, { x => exp8(x) }, { x => std.f64.exp(x) }) < 0.00000025
+    assert worst(-30.0, 30.0, { x => silu8(x) }, { x => x / (1.0 + std.f64.exp(-x)) }) < 0.00000025
+    assert worst(-9.0, 9.0, { x => tanh8(x) }, { x => std.f64.tanh(x) }) < 0.00000012
+    // The fit itself is only good to 1.5e-7 in the error function.
+    assert worst(-6.0, 6.0, { x => gelu8(x) }, { x => x * 0.5 * (1.0 + std.f64.erf(x * 0.7071067811865476)) }) < 0.0000006
+    assert worst(0.00000006, 1.0, { x => log8(x) }, { x => std.f64.ln(x) }) < 0.00000025
+    assert worst(0.0, 6.2831853, { x => sin_cos8(x).0 }, { x => std.f64.sin(x) }) < 0.00000012
+    assert worst(0.0, 6.2831853, { x => sin_cos8(x).1 }, { x => std.f64.cos(x) }) < 0.00000012
+}

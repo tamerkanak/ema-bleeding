@@ -1,0 +1,51 @@
+/// Rotary position embeddings: each half of a query or key is a set of planes turned by an angle that
+/// grows with the position.
+namespace ema
+
+/// Cosines and sines for a list of positions, `half` of each per position, in rows padded to eights.
+struct Rope { half: u64, stride: u64, cos: Vec<f32>, sin: Vec<f32> }
+
+/// Angles for `positions` in a space of `dim` dimensions.
+fn Rope.new(positions: [f32], dim: u64) -> Rope requires dim >= 16 && dim < 4096 && dim % 2 == 0 {
+    let half = dim / 2
+    let stride = (half + 7) / 8 * 8
+    let speed: Vec<f32> = Vec.filled(stride, 0.0)
+    for i in 0..half { speed[i] = 1.0 / std.f32.pow(10000.0, i.to_f32() / half.to_f32()) }
+    let cos: Vec<f32> = Vec.filled(positions.len() * stride, 0.0)
+    let sin: Vec<f32> = Vec.filled(positions.len() * stride, 0.0)
+    for p in 0..positions.len() {
+        let (from, to) = (p * stride, (p + 1) * stride)
+        angles(positions[p], speed, mut cos.items.slice_mut(from, to), mut sin.items.slice_mut(from, to))
+    }
+    Rope { half, stride, cos, sin }
+}
+
+priv fn angles(at: f32, speed: [f32], mut cos: [f32], mut sin: [f32])
+    requires speed.len() % 8 == 0 && cos.len() == speed.len() && sin.len() == speed.len()
+{
+    for i in 0..speed.len() / 8 {
+        let (s, c) = sin_cos8(std.simd.f32x8.splat(at) * std.simd.f32x8.load_slice(speed, i * 8))
+        std.simd.f32x8.store_slice(c, mut cos, i * 8)
+        std.simd.f32x8.store_slice(s, mut sin, i * 8)
+    }
+}
+
+/// Turns `x`, one vector of `2 * half` values, by the angles of position `p`.
+fn Rope.turn(r: Rope, p: u64, x: [f32], mut y: [f32])
+    requires r.half >= 8 && x.len() == 2 * r.half && y.len() == x.len() && r.stride >= r.half
+{
+    let cos = r.cos.view_of()[p * r.stride..p * r.stride + r.half]
+    let sin = r.sin.view_of()[p * r.stride..p * r.stride + r.half]
+    let i: u64 = 0
+    while true {
+        let c = std.simd.f32x8.load_slice(cos, i)
+        let s = std.simd.f32x8.load_slice(sin, i)
+        let a = std.simd.f32x8.load_slice(x, i)
+        let b = std.simd.f32x8.load_slice(x, r.half + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(a, c, -(b * s)), mut y, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(b, c, a * s), mut y, r.half + i)
+        if i + 8 >= r.half { break }
+        // The last eight may repeat a few planes.
+        i = std.num.min(i + 8, r.half - 8)
+    }
+}

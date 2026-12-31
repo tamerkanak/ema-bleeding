@@ -1,0 +1,136 @@
+/// Elementary functions on eight floats at a time. Each is within a few units in the last place of
+/// the exact value over the range the model uses.
+namespace ema
+
+/// e^x. Results below the smallest normal float come out as about 1e-38, never as a denormal.
+@inline @overflow(wrap)
+fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = std.simd.f32x8.splat(-87.33654)
+    let v = std.simd.f32x8.min(std.simd.f32x8.max(x, lo), std.simd.f32x8.splat(88.02969))
+    let t = std.simd.f32x8.fma(v, std.simd.f32x8.splat(1.4426950408889634), std.simd.f32x8.splat(12582912.0))
+    let n = t - std.simd.f32x8.splat(12582912.0)
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693359375), v)
+    r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(0.000212194440), r)
+    let p = std.simd.f32x8.splat(0.00019875691500)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0013981999507))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0083334519073))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041665795894))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666665459))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.50000001201))
+    let one = std.simd.f32x8.splat(1.0)
+    p = std.simd.f32x8.fma(std.simd.f32x8.fma(p, r, one), r, one)
+    // The low bits of `t` are n: add it to the exponent.
+    let scale = (std.simd.f32x8.to_bits(t) + std.simd.u32x8.splat(127)) << std.simd.u32x8.splat(23)
+    p * std.simd.f32x8.from_bits(scale)
+}
+
+/// The sigmoid linear unit, x / (1 + e^-x).
+@inline
+fn silu8(x: simd<f32, 8>) -> simd<f32, 8> {
+    x / (std.simd.f32x8.splat(1.0) + exp8(-x))
+}
+
+/// The Gaussian error linear unit. The error function is the Abramowitz and Stegun fit 7.1.26, the
+/// one PyTorch evaluates on a CPU.
+@inline
+fn gelu8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let v = x * std.simd.f32x8.splat(0.7071067811865476)
+    let t = one / std.simd.f32x8.fma(std.simd.f32x8.splat(0.3275911), std.simd.f32x8.abs(v), one)
+    let r = std.simd.f32x8.fma(std.simd.f32x8.splat(1.061405429), t, std.simd.f32x8.splat(-1.453152027))
+    r = std.simd.f32x8.fma(r, t, std.simd.f32x8.splat(1.421413741))
+    r = std.simd.f32x8.fma(r, t, std.simd.f32x8.splat(-0.284496736))
+    r = std.simd.f32x8.fma(r, t, std.simd.f32x8.splat(0.254829592))
+    let tail = exp8(-(v * v)) * t * r
+    // 1 + erf(v) is 2 - tail above zero and tail below it.
+    let cdf = std.simd.f32x8.select(v < std.simd.f32x8.splat(0.0), tail, std.simd.f32x8.splat(2.0) - tail)
+    x * std.simd.f32x8.splat(0.5) * cdf
+}
+
+/// The hyperbolic tangent: a polynomial near zero, the exponential elsewhere.
+@inline
+fn tanh8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.abs(x)
+    let z = x * x
+    let p = std.simd.f32x8.splat(-0.00570498872745)
+    p = std.simd.f32x8.fma(p, z, std.simd.f32x8.splat(0.0206390887954))
+    p = std.simd.f32x8.fma(p, z, std.simd.f32x8.splat(-0.0537397155531))
+    p = std.simd.f32x8.fma(p, z, std.simd.f32x8.splat(0.133314422036))
+    p = std.simd.f32x8.fma(p, z, std.simd.f32x8.splat(-0.333332819422))
+    let near = std.simd.f32x8.fma(p * z, x, x)
+    let one = std.simd.f32x8.splat(1.0)
+    let far = one - std.simd.f32x8.splat(2.0) / (exp8(a + a) + one)
+    let signed = std.simd.f32x8.select(x < std.simd.f32x8.splat(0.0), -far, far)
+    std.simd.f32x8.select(a < std.simd.f32x8.splat(0.625), near, signed)
+}
+
+/// The natural logarithm of a positive, normal float. Multiplies and adds are deliberately not
+/// fused: [[noise]] needs the bits of the Cephes routine.
+@inline @overflow(wrap)
+fn log8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let bits = std.simd.f32x8.to_bits(x)
+    let e = std.simd.u32x8.to_f32(bits >> std.simd.u32x8.splat(23)) - std.simd.f32x8.splat(126.0)
+    let m = std.simd.f32x8.from_bits((bits & std.simd.u32x8.splat(0x007fffff)) | std.simd.u32x8.splat(0x3f000000))
+    let small = m < std.simd.f32x8.splat(0.707106781186547524)
+    let zero = std.simd.f32x8.splat(0.0)
+    let v = m - one + std.simd.f32x8.select(small, m, zero)
+    e = e - std.simd.f32x8.select(small, one, zero)
+    let z = v * v
+    let y = std.simd.f32x8.splat(0.070376836292)
+    y = y * v + std.simd.f32x8.splat(-0.11514610310)
+    y = y * v + std.simd.f32x8.splat(0.11676998740)
+    y = y * v + std.simd.f32x8.splat(-0.12420140846)
+    y = y * v + std.simd.f32x8.splat(0.14249322787)
+    y = y * v + std.simd.f32x8.splat(-0.16668057665)
+    y = y * v + std.simd.f32x8.splat(0.20000714765)
+    y = y * v + std.simd.f32x8.splat(-0.24999993993)
+    y = y * v + std.simd.f32x8.splat(0.33333331174)
+    y = y * v * z
+    y = y + e * std.simd.f32x8.splat(-0.000212194440)
+    y = y - z * std.simd.f32x8.splat(0.5)
+    v + y + e * std.simd.f32x8.splat(0.693359375)
+}
+
+/// The sine and cosine of a non-negative angle, again with the bits of the Cephes routine.
+@inline @overflow(wrap)
+fn sin_cos8(x: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let one = std.simd.u32x8.splat(1)
+    // The octant, rounded up to an even number.
+    let j = (trunc8(x * std.simd.f32x8.splat(1.27323954473516)) + one) & ~one
+    let q = std.simd.u32x8.to_f32(j)
+    let v = x + q * std.simd.f32x8.splat(-0.78515625)
+    v = v + q * std.simd.f32x8.splat(-0.00024187564849853515625)
+    v = v + q * std.simd.f32x8.splat(-0.0000000377489497744594108)
+    let four = std.simd.u32x8.splat(4)
+    let up = std.simd.u32x8.splat(29)
+    let sin_sign = (j & four) << up
+    let cos_sign = (~(j - std.simd.u32x8.splat(2)) & four) << up
+    let z = v * v
+    let c = std.simd.f32x8.splat(0.00002443315711809948)
+    c = c * z + std.simd.f32x8.splat(-0.001388731625493765)
+    c = c * z + std.simd.f32x8.splat(0.04166664568298827)
+    c = c * z * z - z * std.simd.f32x8.splat(0.5) + std.simd.f32x8.splat(1.0)
+    let s = std.simd.f32x8.splat(-0.00019515295891)
+    s = s * z + std.simd.f32x8.splat(0.0083321608736)
+    s = s * z + std.simd.f32x8.splat(-0.16666654611)
+    s = s * z * v + v
+    let straight = (j & std.simd.u32x8.splat(2)) == std.simd.u32x8.splat(0)
+    let sin = std.simd.f32x8.select(straight, s, c)
+    let cos = std.simd.f32x8.select(straight, c, s)
+    (
+        std.simd.f32x8.from_bits(std.simd.f32x8.to_bits(sin) ^ sin_sign),
+        std.simd.f32x8.from_bits(std.simd.f32x8.to_bits(cos) ^ cos_sign),
+    )
+}
+
+/// The integer part of a float in 0..2^22.
+@inline @overflow(wrap)
+priv fn trunc8(x: simd<f32, 8>) -> simd<u32, 8> {
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let near = x + magic
+    let n = std.simd.f32x8.to_bits(near) - std.simd.f32x8.to_bits(magic)
+    // Rounding to nearest may have gone up by one.
+    let over = (near - magic) > x
+    n - std.simd.u32x8.select(over, std.simd.u32x8.splat(1), std.simd.u32x8.splat(0))
+}

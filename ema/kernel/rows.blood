@@ -1,0 +1,108 @@
+/// Passes over rows of floats: normalization, activations and scaled sums.
+namespace ema
+
+/// The mean and variance of `x`, whose length is a multiple of eight.
+fn moments(x: [f32]) -> (f32, f32) requires x.len() % 8 == 0 && x.len() > 0 {
+    let zero = std.simd.f32x8.splat(0.0)
+    let sum = zero
+    for i in 0..x.len() / 8 { sum = sum + std.simd.f32x8.load_slice(x, i * 8) }
+    let n = x.len().to_f32()
+    let mean = std.simd.f32x8.reduce_add(sum) / n
+    let m = std.simd.f32x8.splat(mean)
+    let sq = zero
+    for i in 0..x.len() / 8 {
+        let d = std.simd.f32x8.load_slice(x, i * 8) - m
+        sq = std.simd.f32x8.fma(d, d, sq)
+    }
+    (mean, std.simd.f32x8.reduce_add(sq) / n)
+}
+
+/// Layer normalization of one row: `y = (x - mean) / sqrt(var + eps) * gain + shift`.
+fn layer_norm(x: [f32], gain: [f32], shift: [f32], eps: f32, mut y: [f32])
+    requires x.len() % 8 == 0 && x.len() > 0 && gain.len() == x.len() && shift.len() == x.len() && y.len() == x.len()
+{
+    let (mean, var) = moments(x)
+    scale_shift(x, mean, 1.0 / std.f32.sqrt(var + eps), gain, shift, mut y)
+}
+
+/// `y = (x - mean) * scale * gain + shift` for one row.
+fn scale_shift(x: [f32], mean: f32, scale: f32, gain: [f32], shift: [f32], mut y: [f32])
+    requires x.len() % 8 == 0 && gain.len() == x.len() && shift.len() == x.len() && y.len() == x.len()
+{
+    let m = std.simd.f32x8.splat(mean)
+    let s = std.simd.f32x8.splat(scale)
+    for i in 0..x.len() / 8 {
+        let v = (std.simd.f32x8.load_slice(x, i * 8) - m) * s
+        let g = std.simd.f32x8.load_slice(gain, i * 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, g, std.simd.f32x8.load_slice(shift, i * 8)), mut y, i * 8)
+    }
+}
+
+/// `y += gain * x` for one row.
+fn add_scaled(x: [f32], gain: [f32], mut y: [f32])
+    requires x.len() % 8 == 0 && gain.len() == x.len() && y.len() == x.len()
+{
+    for i in 0..x.len() / 8 {
+        let v = std.simd.f32x8.fma(
+            std.simd.f32x8.load_slice(gain, i * 8), std.simd.f32x8.load_slice(x, i * 8), std.simd.f32x8.load_slice(y, i * 8),
+        )
+        std.simd.f32x8.store_slice(v, mut y, i * 8)
+    }
+}
+
+/// Applies [[silu8]] in place.
+fn silu(mut x: [f32]) requires x.len() % 8 == 0 {
+    for i in 0..x.len() / 8 { std.simd.f32x8.store_slice(silu8(std.simd.f32x8.load_slice(x, i * 8)), mut x, i * 8) }
+}
+
+/// Applies [[gelu8]] in place.
+fn gelu(mut x: [f32]) requires x.len() % 8 == 0 {
+    for i in 0..x.len() / 8 { std.simd.f32x8.store_slice(gelu8(std.simd.f32x8.load_slice(x, i * 8)), mut x, i * 8) }
+}
+
+/// The gate of a SwiGLU: `a = silu(a) * b`.
+fn swiglu(mut a: [f32], b: [f32]) requires a.len() % 8 == 0 && b.len() == a.len() {
+    for i in 0..a.len() / 8 {
+        let v = silu8(std.simd.f32x8.load_slice(a, i * 8)) * std.simd.f32x8.load_slice(b, i * 8)
+        std.simd.f32x8.store_slice(v, mut a, i * 8)
+    }
+}
+
+/// The dot product of two rows whose length is a multiple of eight.
+fn dot(a: [f32], b: [f32]) -> f32 requires a.len() % 8 == 0 && b.len() == a.len() {
+    let sum = std.simd.f32x8.splat(0.0)
+    for i in 0..a.len() / 8 {
+        sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i * 8), std.simd.f32x8.load_slice(b, i * 8), sum)
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+/// `y += k * x`.
+fn axpy(k: f32, x: [f32], mut y: [f32]) requires x.len() % 8 == 0 && y.len() == x.len() {
+    let g = std.simd.f32x8.splat(k)
+    for i in 0..x.len() / 8 {
+        let v = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, i * 8), std.simd.f32x8.load_slice(y, i * 8))
+        std.simd.f32x8.store_slice(v, mut y, i * 8)
+    }
+}
+
+/// Turns the first `n` values of `x` into weights that sum to one, `e^(scale * x)` over their sum. The
+/// padding after them becomes zero.
+fn softmax(mut x: [f32], n: u64, scale: f32) requires x.len() % 8 == 0 && n <= x.len() && n > 0 {
+    let g = std.simd.f32x8.splat(scale)
+    let best = std.simd.f32x8.splat(-1.0e30)
+    for i in n..x.len() { x[i] = -1.0e30 }
+    for i in 0..x.len() / 8 { best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(x, i * 8)) }
+    let top: f32 = -1.0e30
+    for v in std.simd.f32x8.to_array(best) { top = std.f32.max(top, v) }
+    let peak = std.simd.f32x8.splat(top)
+    let sum = std.simd.f32x8.splat(0.0)
+    for i in 0..x.len() / 8 {
+        let v = exp8((std.simd.f32x8.load_slice(x, i * 8) - peak) * g)
+        std.simd.f32x8.store_slice(v, mut x, i * 8)
+        sum = sum + v
+    }
+    let share = std.simd.f32x8.splat(1.0 / std.simd.f32x8.reduce_add(sum))
+    for i in 0..x.len() / 8 { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i * 8) * share, mut x, i * 8) }
+    for i in n..x.len() { x[i] = 0.0 }
+}
