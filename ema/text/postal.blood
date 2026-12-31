@@ -1,0 +1,315 @@
+/// Reads postal addresses: `Atatürk Mah. 5. Sok. No: 12/4 Kadıköy/İstanbul`.
+///
+/// `No`, `D` and `Mah.` are also ordinary words, so they count only where several of them come together
+/// or a word like `Adres` announces them.
+namespace ema
+
+/// A word of an address.
+@derive(Copy) priv struct Part {
+    from: u64, to: u64,
+    /// Not part of any address: a link, or a file name.
+    shut: bool,
+    /// Whether a sentence ends in front of the word, and behind it.
+    after_stop: bool, stop: bool,
+    /// Digits with a period, as in `5. Sok.`.
+    nth: bool,
+    /// Whether only a space separates it from the word before.
+    spaced: bool,
+}
+
+@derive(Copy, Eq) priv enum Field { Number, Floor, Flat, Postcode, Quarter, Avenue, Street }
+
+/// A place in the text with its reading.
+struct Place { from: u64, to: u64, said: str, literal: bool }
+
+/// A part of an address before it is known whether there is one.
+priv struct Sign { field: Field, from: u64, to: u64, next: u64, body: str, named: bool, valid: bool }
+
+priv fn alias(word: str) -> Option<Field> {
+    .Some(match word {
+        "mah." | "Mah." | "MAH." | "mh." | "Mh." | "MH." => .Quarter,
+        "cad." | "Cad." | "CAD." | "cd." | "Cd." | "CD." => .Avenue,
+        "sk." | "Sk." | "SK." | "sok." | "Sok." | "SOK." => .Street,
+        _ => { return .None },
+    })
+}
+
+priv fn field_label(word: str) -> Option<Field> {
+    .Some(match word {
+        "no" | "No" | "NO" => .Number, "kat" | "Kat" | "KAT" => .Floor, "d" | "D" | "daire" | "Daire" | "DAİRE" => .Flat,
+        _ => { return .None },
+    })
+}
+
+priv fn announces_address(word: str) -> bool {
+    match if word.ends_with(":") { word[..word.len() - 1] } else { word[0..] } {
+        "adres" | "Adres" | "ADRES" | "adresi" | "Adresi" | "ADRESİ" | "adresiniz" | "Adresiniz" | "ADRESİNİZ" => true,
+        _ => false,
+    }
+}
+
+priv fn is_stop(c: u32) -> bool { c == ';' || c == '!' || c == '?' }
+
+priv fn is_postcode(text: str) -> bool { text.len() == 5 && all_digits(text) }
+
+/// Whether `word` is written like a name.
+priv fn is_name(word: str) -> bool {
+    let first = first_char(word)
+    if std.text.lower_char(first) == first { return false }
+    for c in word.chars() { if !is_letter(c) && c != '-' && !is_apostrophe(c) { return false } }
+    true
+}
+
+/// The slash between two names, as in `Kadıköy/İstanbul`.
+priv fn name_slash(word: str) -> Option<u64> {
+    let at = word.find("/") ?? return .None
+    if is_name(word[..at]) && is_name(word[at + 1..]) { .Some(at) } else { .None }
+}
+
+/// The words of `text`, cut at commas and brackets.
+priv fn parts_of(text: str) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let (at, stop) = (0u64, false)
+    for atom in text.split(" ") {
+        let (from, to) = (at, at + atom.len())
+        at = to + 1
+        let shut = is_address(atom) || atom.contains("\\") || std.text.ascii_lower_str(atom).starts_with("d:/")
+        let whole = shut || is_code(atom)
+        let (start, ended) = (from, false)
+        for (offset, c) in atom.char_indices() {
+            let here = from + offset
+            let after = here + std.text.scalar_len(text.byte(here))
+            let decimal = c == ',' && here > start && is_digit(text.byte(here - 1).to_u32()) && here + 1 < to && is_digit(text.byte(here + 1).to_u32())
+            if whole && !only_marks(text[here..to]) && !(only_marks(text[from..after]) && !shut) { continue }
+            if !is_mark(c) || decimal { continue }
+            add_part(text, start, here, shut, mut stop, mut parts)
+            if is_stop(c) { stop = true }
+            start = after
+        }
+        add_part(text, start, to, shut, mut stop, mut parts)
+    }
+    for k in 0..parts.len() {
+        if !parts[k].nth { continue }
+        let kept = k + 1 < parts.len() && !parts[k + 1].after_stop && !parts[k + 1].shut && parts[k + 1].spaced
+            && alias(text[parts[k + 1].from..parts[k + 1].to]) is .Some(.Street)
+        if !kept {
+            parts[k].to -= 1
+            parts[k].stop = true
+        }
+    }
+    parts
+}
+
+priv fn is_mark(c: u32) -> bool {
+    match c { ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '“' | '”' | '«' | '»' => true, _ => false }
+}
+
+priv fn only_marks(text: str) -> bool {
+    for c in text.chars() { if !is_mark(c) { return false } }
+    true
+}
+
+/// Adds bytes `from..to` as a part. A period at its end is a stop unless it belongs to the word.
+priv fn add_part(text: str, from: u64, to: u64, shut: bool, mut stop: bool, mut parts: Vec<Part>) {
+    if from == to { return }
+    let word = text[from..to]
+    let nth = word.ends_with(".") && !shut && all_digits(word[..word.len() - 1])
+    let ends = word.ends_with(".") && !nth && alias(word) is .None
+    let end = if ends { to - 1 } else { to }
+    if from == end {
+        stop = true
+        return
+    }
+    let before = if parts.len() == 0 { 0 } else { parts[parts.len() - 1].to }
+    parts.push(Part { from, to: end, shut, after_stop: stop, stop: ends, nth, spaced: text[before..from].trim() == "" })
+    stop = ends
+}
+
+/// The addresses in `text`, in order.
+fn addresses(text: str) -> Vec<Place> {
+    let places: Vec<Place> = []
+    if !text.contains(":") && !text.contains(".") && !text.contains("posta") && !text.contains("Posta") && !text.contains("POSTA") { return places }
+    let parts = parts_of(text)
+    let from: u64 = 0
+    while from < parts.len() {
+        let to = from + 1
+        while to < parts.len() && !parts[to - 1].stop && !parts[to].after_stop { to += 1 }
+        read_sentence(text, parts[from..to].to_vec(), mut places)
+        from = to
+    }
+    places
+}
+
+/// The label that starts at part `k`, where it ends, and the next part. The label may have its value
+/// attached: `No:12`.
+priv fn label_at(text: str, parts: Vec<Part>, k: u64) -> Option<(Field, u64, u64)> {
+    if parts[k].shut { return .None }
+    let word = text[parts[k].from..parts[k].to].clone()
+    let (at, field) = (k, Field.Postcode)
+    if word == "posta" || word == "Posta" || word == "POSTA" {
+        at += 1
+        if at == parts.len() || parts[at].shut || !parts[at].spaced { return .None }
+        let code = text[parts[at].from..parts[at].to].clone().split(":")
+        if !(code[0] == "kodu" && word != "POSTA" || code[0] == "Kodu" && word == "Posta" || code[0] == "KODU" && word == "POSTA") { return .None }
+    } else {
+        let names = word.split(":")
+        field = field_label(names[0]) ?? return .None
+    }
+    let label = text[parts[at].from..parts[at].to]
+    let colon = label.find(":") ?? label.len()
+    if colon < label.len() { return .Some((field, parts[at].from + colon + 1, at + 1)) }
+    if at + 1 == parts.len() || parts[at + 1].shut || !parts[at + 1].spaced { return .None }
+    let next = text[parts[at + 1].from..parts[at + 1].to]
+    if next.starts_with(":") { return .Some((field, parts[at + 1].from + 1, at + 2)) }
+    let first = first_char(next)
+    if field == .Postcode && (is_digit(first) || first == '-' || first == '+') { .Some((field, parts[at].to, at + 1)) } else { .None }
+}
+
+/// The value after the label that ends at byte `at`: where it ends, and the part after it.
+priv fn value_after(text: str, parts: Vec<Part>, at: u64, next: u64) -> (u64, u64) {
+    let (end, k) = (at, next)
+    if parts[next - 1].to > at && parts[next - 1].from < at {
+        end = parts[next - 1].to
+    } else {
+        if k == parts.len() || parts[k].shut { return (at, k) }
+        let word = text[parts[k].from..parts[k].to]
+        if label_at(text, parts, k) is .Some(_) { return (at, k) }
+        if alias(word) is .Some(_) || announces_address(word) || name_slash(word) is .Some(_) { return (at, k) }
+        end = parts[k].to
+        k += 1
+    }
+    while k < parts.len() && !parts[k].shut && text.byte(parts[k].from) == '/' {
+        end = parts[k].to
+        let lone = end - parts[k].from == 1
+        k += 1
+        if lone && k < parts.len() && !parts[k].shut && alias(text[parts[k].from..parts[k].to]) is .None && label_at(text, parts, k) is .None {
+            end = parts[k].to
+            k += 1
+        }
+    }
+    (end, k)
+}
+
+/// Says the value of a label: `12`, or `12/4` for a building and a flat. `.None` when it is something else.
+priv fn read_value(body: str, field: Field, flats: bool) -> Option<str> {
+    if field == .Postcode { return if is_postcode(body) { .Some("posta kodu ${digits(body)}") } else { .None } }
+    let sides = body.split("/")
+    if sides.len() > 2 || sides.len() == 2 && field != .Number { return .None }
+    let said: Vec<str> = []
+    for side in sides {
+        let n = side.trim().clone()
+        let bare = if field == .Floor && (n.starts_with("-") || n.starts_with("+")) { n[1..].clone() } else { n.clone() }
+        if !all_digits(bare) || field != .Floor && bare.replace("0", "") == "" { return .None }
+        let number = read_number(n, .Bare) ?? return .None
+        said.push(number.said)
+    }
+    let label = match field { .Number => "numara", .Floor => "kat", _ => "daire" }
+    .Some(if said.len() == 1 { "$label ${said[0]}" } else if flats { "$label ${said[0]} bölü ${said[1]}" } else { "bina numarası ${said[0]}, daire numarası ${said[1]}" })
+}
+
+/// Finds the address in one sentence, whose words are `parts`.
+priv fn read_sentence(text: str, parts: Vec<Part>, mut places: Vec<Place>) {
+    let signs: Vec<Sign> = []
+    let (cue, flats, labelled) = (Option<u64>.None, false, false)
+    let (numbers, names) = ([false; 7], [false; 7])
+    let k: u64 = 0
+    while k < parts.len() {
+        let part = parts[k]
+        let word = text[part.from..part.to].clone()
+        if !part.shut && cue is .None && announces_address(word) { cue = .Some(part.from) }
+        if label_at(text, parts, k) is .Some((field, at, next)) {
+            let (end, after) = value_after(text, parts, at, next)
+            let body = text[at..end].trim().clone()
+            let valid = read_value(body, field, false) is .Some(_)
+            labelled = true
+            flats = flats || field == .Flat
+            if valid { numbers[field_index(field)] = true }
+            signs.push(Sign { field, from: part.from, to: end, next: after, body, named: true, valid })
+            k = after
+            continue
+        }
+        if !part.shut {
+            if part.nth && k + 1 < parts.len() {
+                let number = read_number(word, .Nth)
+                let valid = !zero_padded(word[..word.len() - 1]) && number is .Some(_)
+                if valid { names[field_index(.Street)] = true }
+                signs.push(Sign { field: .Street, from: part.from, to: parts[k + 1].to, next: k + 2, body: word, named: true, valid })
+                k += 2
+                continue
+            }
+            if alias(word) is .Some(field) {
+                let named = k > 0 && !parts[k - 1].shut && part.spaced && is_name(text[parts[k - 1].from..parts[k - 1].to]) && !announces_address(text[parts[k - 1].from..parts[k - 1].to])
+                if named { names[field_index(field)] = true }
+                signs.push(Sign { field, from: part.from, to: part.to, next: k + 1, body: "", named, valid: true })
+            }
+        }
+        k += 1
+    }
+    let (named, numbered) = (count_set(names), count_set(numbers))
+    let certain = false
+    for s in signs.view_of() { certain = certain || s.named }
+    let told = cue is .Some(_) && certain
+    let is_one = told || named > 1 || named > 0 && labelled || numbered > 1
+    let start: u64 = if told { cue ?? 0 } else { 0 }
+    // The word that announces the address keeps its colon.
+    for part in parts.view_of() {
+        let word = text[part.from..part.to]
+        if told && part.from == start && word.ends_with(":") { places.push(Place { from: part.from, to: part.to, said: word.clone(), literal: false }) }
+    }
+    let (inside, next_sign) = (false, 0u64)
+    k = 0
+    while k < parts.len() {
+        while next_sign < signs.len() && signs[next_sign].from < parts[k].from { next_sign += 1 }
+        if next_sign < signs.len() && signs[next_sign].from == parts[k].from {
+            let s = signs[next_sign]
+            if is_one && s.from >= start && (s.named || inside) || !is_one && s.field == .Postcode {
+                places.push(place_of(text, s, flats))
+                inside = is_one
+            }
+            k = s.next
+            continue
+        }
+        if inside && !parts[k].shut && only_names(text, parts, k + 1) {
+            let (from, to) = (parts[k].from, parts[k].to)
+            let word = text[from..to]
+            if is_postcode(word) && k + 1 < parts.len() { places.push(Place { from, to, said: "posta kodu ${digits(word)}", literal: false }) }
+            if name_slash(word) is .Some(at) { places.push(Place { from, to, said: "${word[..at]}, ${word[at + 1..]}", literal: false }) }
+        }
+        k += 1
+    }
+}
+
+priv fn field_index(f: Field) -> u64 {
+    match f { .Number => 0, .Floor => 1, .Flat => 2, .Quarter => 3, .Avenue => 4, .Street => 5, .Postcode => 6 }
+}
+
+/// How many kinds of field are set, without the postcode.
+priv fn count_set(set: [bool; 7]) -> u64 {
+    let n: u64 = 0
+    for k in 0..6 { if set[k] { n += 1 } }
+    n
+}
+
+/// Whether every part from `k` on is a name, or two with a slash between them.
+priv fn only_names(text: str, parts: Vec<Part>, k: u64) -> bool {
+    for i in k..parts.len() {
+        let word = text[parts[i].from..parts[i].to]
+        if parts[i].shut || !is_name(word) && name_slash(word) is .None { return false }
+    }
+    true
+}
+
+priv fn place_of(text: str, s: Sign, flats: bool) -> Place {
+    let said: Option<str> = match s.field {
+        .Quarter => .Some("mahallesi"),
+        .Avenue => .Some("caddesi"),
+        .Street => if s.body == "" { .Some("sokak") } else {
+            match read_number(s.body, .Nth) { .Some(n) if s.valid => .Some("${n.said} sokak"), _ => .None }
+        },
+        _ => read_value(s.body, s.field, flats),
+    }
+    match said {
+        .Some(said) => Place { from: s.from, to: s.to, said, literal: false },
+        .None => Place { from: s.from, to: s.to, said: literal(text[s.from..s.to], .Words), literal: true },
+    }
+}
