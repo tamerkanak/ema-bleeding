@@ -1,0 +1,52 @@
+/// `ema-bench WEIGHTS THREADS` answers requests from standard input, one per line, until the input ends.
+/// `tools/benchmark.py` talks to it, and to a Python program that does the same with the official package.
+///
+/// A request is `say TEXT` or `first TEXT`. The answer holds four numbers: seconds until the first part,
+/// seconds in all, samples, and the most bytes of memory the process has used. `first` stops after one part.
+namespace ema_bench
+
+struct Stop { why: str }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let why = try {
+        provide { std.tasks.PoolTasks } { serve()? }
+        return 0
+    } catch {
+        Stop { why } => why,
+        ema.BadSettings { why } => why,
+        ema.BadWeights { why } => why,
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+        std.Malformed { .. } => "a request is not UTF-8",
+        std.io.TooLong { .. } => "a request is too long",
+    }
+    std.sys.Stdio.eprintln("ema-bench: $why")
+    1
+}
+
+fn serve() needs { std.sys.Host, std.tasks.Tasks } fails {
+    Stop, ema.BadSettings, ema.BadWeights, std.sys.IoError, std.Malformed, std.io.TooLong,
+} {
+    let usage = "usage: ema-bench WEIGHTS THREADS"
+    let weights = std.sys.Env.arg(0) ?? { fail Stop { why: usage } }
+    let threads = (std.sys.Env.arg(1) ?? "").parse_u64() ?? { fail Stop { why: usage } }
+    let voice = ema.Voice.open(weights)?
+    answer("ready")?
+    let requests = std.io.StdinLineReader.new(std.io.Options {})
+    while requests.next_line()? is .Some(line) {
+        let soon = line.starts_with("first ")
+        let text = line[if soon { 6 } else { 4 }..]
+        let began = std.perf.now_ns()
+        let speech = voice.speech(text, ema.Settings { threads, soon })?
+        let (samples, first): (u64, f64) = (0, 0.0)
+        while speech.next(voice) is .Some(part) {
+            if samples == 0 { first = seconds_since(began) }
+            samples += part.len()
+            if soon { break }
+        }
+        answer("$first ${seconds_since(began)} $samples ${std.perf.peak_rss_bytes() ?? 0}")?
+    }
+}
+
+fn answer(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }
+
+fn seconds_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1000000000.0 }

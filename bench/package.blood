@@ -1,0 +1,7 @@
+/// `ema-bench`: the engine as a server on standard input, for `tools/benchmark.py`.
+Package {
+    name: "ema-bench"
+    src: "."
+    entry: "ema_bench.main"
+    deps: [Dep { name: "ema", caps: [.Fs, .Scheduler] }]
+}
