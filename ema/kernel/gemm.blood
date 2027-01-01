@@ -1,4 +1,4 @@
-// Kernel: matmul walks a packed matrix sixteen columns at a time, six or four rows per step, one FMA register per eight outputs.
+// Kernel: matmul walks a packed matrix sixteen columns at a time, six or four rows per step, one FMA register per eight outputs. eights does the same for eight columns and twelve rows.
 // Reference: ema/kernel/gemm_tests.blood#ref_matmul
 // Test: ema/kernel/gemm_tests.blood#matmul matches the scalar product for every row count and width
 /// The one matrix product everything else is built from: `y = x * w + bias`, with `w` packed ahead
@@ -193,4 +193,68 @@ priv fn mk1(n: u64, w: [f32], b: [f32], x: [f32], mut y: [f32])
     let ww = w[0..n * 16]
     for i in 0..n { madd(xx[i], std.simd.f32x8.load_slice(ww, i * 16), std.simd.f32x8.load_slice(ww, i * 16 + 8), mut a, mut c) }
     keep(a, c, mut y[0..16])
+}
+
+/// `y[r] = x[r] * w` for rows of eight columns, which lie side by side. `w` is `[n][8]`, and with `n` at
+/// sixteen a row of `x` reads on into the next one.
+fn eights(w: [f32], x: [f32], rows: u64, mut y: [f32])
+    requires rows > 0 && rows < 65536 && (w.len() == 64 || w.len() == 128) && x.len() == rows * 8 + w.len() / 8 - 8 && y.len() == rows * 8
+{
+    if w.len() == 64 { eights_of(8, w, x, rows, mut y) } else { eights_of(16, w, x, rows, mut y) }
+}
+
+/// [[eights]] with the number of inputs written out, so that the compiler can unroll the steps.
+@inline(always)
+priv fn eights_of(n: u64, w: [f32], x: [f32], rows: u64, mut y: [f32]) {
+    let ww = w[0..n * 8]
+    for s in 0..rows / 12 { mk12(n, ww, x[s * 96..s * 96 + 88 + n], mut y[s * 96..s * 96 + 96]) }
+    if rows % 12 > 0 {
+        // As in [[matmul]], the last step may repeat a few rows.
+        if rows > 12 {
+            let at = (rows - 12) * 8
+            mk12(n, ww, x[at..at + 88 + n], mut y[at..at + 96])
+        } else {
+            for r in 0..rows {
+                let sum = std.simd.f32x8.splat(0.0)
+                let some = x[r * 8..r * 8 + n]
+                for i in 0..n { sum = std.simd.f32x8.fma(std.simd.f32x8.splat(some[i]), std.simd.f32x8.load_slice(ww, i * 8), sum) }
+                std.simd.f32x8.store_slice(sum, mut y, r * 8)
+            }
+        }
+    }
+}
+
+/// Twelve rows of eight columns.
+@inline(always)
+priv fn mk12(n: u64, w: [f32], x: [f32], mut y: [f32]) requires w.len() == n * 8 && x.len() == 88 + n && y.len() == 96 {
+    let zero = std.simd.f32x8.splat(0.0)
+    let (a0, a1, a2, a3, a4, a5) = (zero, zero, zero, zero, zero, zero)
+    let (b0, b1, b2, b3, b4, b5) = (zero, zero, zero, zero, zero, zero)
+    for i in 0..n {
+        let g = std.simd.f32x8.load_slice(w, i * 8)
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[i]), g, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[8 + i]), g, a1)
+        a2 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[16 + i]), g, a2)
+        a3 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[24 + i]), g, a3)
+        a4 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[32 + i]), g, a4)
+        a5 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[40 + i]), g, a5)
+        b0 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[48 + i]), g, b0)
+        b1 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[56 + i]), g, b1)
+        b2 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[64 + i]), g, b2)
+        b3 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[72 + i]), g, b3)
+        b4 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[80 + i]), g, b4)
+        b5 = std.simd.f32x8.fma(std.simd.f32x8.splat(x[88 + i]), g, b5)
+    }
+    std.simd.f32x8.store_slice(a0, mut y, 0)
+    std.simd.f32x8.store_slice(a1, mut y, 8)
+    std.simd.f32x8.store_slice(a2, mut y, 16)
+    std.simd.f32x8.store_slice(a3, mut y, 24)
+    std.simd.f32x8.store_slice(a4, mut y, 32)
+    std.simd.f32x8.store_slice(a5, mut y, 40)
+    std.simd.f32x8.store_slice(b0, mut y, 48)
+    std.simd.f32x8.store_slice(b1, mut y, 56)
+    std.simd.f32x8.store_slice(b2, mut y, 64)
+    std.simd.f32x8.store_slice(b3, mut y, 72)
+    std.simd.f32x8.store_slice(b4, mut y, 80)
+    std.simd.f32x8.store_slice(b5, mut y, 88)
 }

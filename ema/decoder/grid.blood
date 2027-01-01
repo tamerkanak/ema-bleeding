@@ -75,14 +75,14 @@ fn add_into(a: [f32], mut y: [f32]) requires y.len() == a.len() {
     for i in blocks * 8..a.len() { y[i] = y[i] + a[i] }
 }
 
-/// `y = leaky(a / share)`.
+/// `y = leaky(a * share)`.
 fn soften(a: [f32], share: f32, slope: f32, mut y: [f32]) requires y.len() == a.len() {
     let blocks = a.len() / 8
     let d = std.simd.f32x8.splat(share)
     let g = std.simd.f32x8.splat(slope)
-    for i in 0..blocks { std.simd.f32x8.store_slice(leaky(std.simd.f32x8.load_slice(a, i * 8) / d, g), mut y, i * 8) }
+    for i in 0..blocks { std.simd.f32x8.store_slice(leaky(std.simd.f32x8.load_slice(a, i * 8) * d, g), mut y, i * 8) }
     for i in blocks * 8..a.len() {
-        let v = a[i] / share
+        let v = a[i] * share
         y[i] = std.f32.max(v, v * slope)
     }
 }

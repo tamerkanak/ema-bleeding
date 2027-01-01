@@ -61,7 +61,7 @@ priv fn Conv.load(mut w: Weights, name: str, c: u64, taps: u64, dilation: u64) -
 {
     let kernel = w.read("$name.weight", [taps, c, c])?
     let bias = w.read("$name.bias", [c])?
-    if c >= PANEL { .Wide { t: Toom.new(kernel, bias, c, taps, dilation) } } else { .Narrow { p: Planar.new(kernel, bias, c, c, taps, dilation) } }
+    if c >= WIDE { .Wide { t: Toom.new(kernel, bias, c, taps, dilation) } } else { .Narrow { p: Planar.new(kernel, bias, c, c, taps, dilation) } }
 }
 
 /// Lays a transposed convolution out as a product: row `i` of the input and the one before it make
@@ -84,7 +84,7 @@ priv fn Rise.load(mut w: Weights, name: str, rate: u64, c_in: u64, c_out: u64) -
         }
     }
     let every: Vec<f32> = [bias[o % c_out] for o in 0..out]
-    if c_in >= PANEL { .Wide { m: Packed.new(joined, every, 2 * c_in, out) } } else { .Narrow { p: Planar.new(joined, every, c_in, out, 2, 1) } }
+    if c_in >= WIDE { .Wide { m: Packed.new(joined, every, 2 * c_in, out) } } else { .Narrow { p: Planar.new(joined, every, c_in, out, 2, 1) } }
 }
 
 /// The samples of frames `from..to` of the piece whose latents are `z`.

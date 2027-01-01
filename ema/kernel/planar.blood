@@ -48,15 +48,19 @@ fn Planar.run(p: Planar, x: [f32], x_cap: u64, n: u64, mut y: [f32], y_cap: u64)
     for g in 0..p.bias.len() / 4 {
         let w = p.w.view_of()[g * size..(g + 1) * size]
         let b = p.bias.view_of()[g * 4..g * 4 + 4]
-        let at: u64 = 0
-        while at < n {
-            step4(w, b, p.taps, p.dilation, x[at..], x_cap, mut y[g * 4 * y_cap + at..], y_cap)
-            at += RUN
-        }
+        group((n + RUN - 1) / RUN, w, b, p.taps, p.dilation, x, x_cap, mut y[g * 4 * y_cap..], y_cap)
     }
 }
 
+/// `steps` times twenty-four samples of four channels.
 @inline(never)
+priv fn group(steps: u64, w: [f32], b: [f32], taps: u64, dilation: u64, x: [f32], x_cap: u64, mut y: [f32], y_cap: u64)
+    requires b.len() == 4 && steps < 65536 && y_cap < 16777216
+{
+    for s in 0..steps { step4(w, b, taps, dilation, x[s * RUN..], x_cap, mut y[s * RUN..], y_cap) }
+}
+
+@inline(always)
 priv fn step4(w: [f32], b: [f32], taps: u64, dilation: u64, x: [f32], x_cap: u64, mut y: [f32], y_cap: u64)
     requires b.len() == 4 && taps > 0 && taps < 16 && dilation > 0 && dilation < 16 && w.len() < 65536 && x_cap < 16777216 && y_cap < 16777216
         && y.len() >= y_cap * 3 + 24

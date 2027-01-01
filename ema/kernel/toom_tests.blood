@@ -21,20 +21,21 @@ fn ref_conv(w: [f32], bias: [f32], c_in: u64, c_out: u64, taps: u64, dilation: u
 }
 
 test "Toom.run matches the scalar convolution for every kernel and dilation" {
-    let c: u64 = 16
     let room = ToomRoom.new()
-    for taps in [3u64, 5, 9] {
-        for dilation in [1u64, 3, 5] {
-            let w = test_values(taps * c * c, taps)
-            let bias = test_values(c, 3)
-            let t = Toom.new(w, bias, c, taps, dilation)
-            for blocks in [1u64, 2, 7] {
-                let rows = blocks * t.grain()
-                let x = test_values((rows + t.reach()) * c, blocks)
-                let y: Vec<f32> = Vec.filled(rows * c, 0.0)
-                t.run(x, 0.1, rows, mut y, mut room)
-                // The kernels here are larger than the model's, and so is the error: sums of 144 terms.
-                assert largest_gap(y, ref_conv(w, bias, c, c, taps, dilation, x, 0.1, rows)) < 0.00002
+    for c in [8u64, 16, 32] {
+        for taps in [3u64, 5, 9] {
+            for dilation in [1u64, 3, 5] {
+                let w = test_values(taps * c * c, taps)
+                let bias = test_values(c, 3)
+                let t = Toom.new(w, bias, c, taps, dilation)
+                for blocks in [1u64, 2, 7, 13] {
+                    let rows = blocks * t.grain()
+                    let x = test_values((rows + t.reach()) * c, blocks)
+                    let y: Vec<f32> = Vec.filled(rows * c, 0.0)
+                    t.run(x, 0.1, rows, mut y, mut room)
+                    // The kernels here are larger than the model's, and so is the error: sums of up to 288 terms.
+                    assert largest_gap(y, ref_conv(w, bias, c, c, taps, dilation, x, 0.1, rows)) < 0.00004
+                }
             }
         }
     }

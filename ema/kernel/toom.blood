@@ -22,7 +22,10 @@ pub struct Toom {
     points: u64,
     /// Four- or five-tap parts the kernel is cut into.
     parts: u64,
-    /// `[point][panel][parts * c][16]`.
+    /// Blocks of [[Toom.grain]] rows worked on at a time: enough to pay for reading the kernel, few enough
+    /// to stay in the cache.
+    batch: u64,
+    /// `[point][panel][parts * c][16]`, or `[point][parts * c][8]` for eight channels.
     w: Vec<f32>,
     bias: Vec<f32>,
 }
@@ -30,15 +33,20 @@ pub struct Toom {
 /// Room for one batch of tiles in transformed form.
 struct ToomRoom { x: Vec<f32>, y: Vec<f32>, none: Vec<f32> }
 
-fn ToomRoom.new() -> ToomRoom { ToomRoom { x: [], y: [], none: [] } }
+fn ToomRoom.new() -> ToomRoom {
+    let size = 8 * PLANE * 128
+    ToomRoom { x: Vec.filled(size, 0.0), y: Vec.filled(size, 0.0), none: Vec.filled(128, 0.0) }
+}
 
 /// Transforms a kernel stored `[taps][c][c]`.
 fn Toom.new(w: [f32], bias: [f32], c: u64, taps: u64, dilation: u64) -> Toom
-    requires (taps == 3 || taps == 5 || taps == 9) && c % 16 == 0 && c > 0 && c <= 256 && w.len() == taps * c * c && bias.len() == c
+    requires (taps == 3 || taps == 5 || taps == 9) && (dilation == 1 || dilation == 3 || dilation == 5) && (c == 8 || c == 16 || c == 32 || c == 64 || c == 128)
+        && w.len() == taps * c * c && bias.len() == c
 {
     let points: u64 = if taps == 3 { 6 } else { 8 }
     let parts: u64 = if taps == 9 { 2 } else { 1 }
     let width = parts * c
+    let panel = std.num.min(c, PANEL)
     let out: Vec<f32> = Vec.filled(points * width * c, 0.0)
     for a in 0..points {
         for part in 0..parts {
@@ -48,16 +56,17 @@ fn Toom.new(w: [f32], bias: [f32], c: u64, taps: u64, dilation: u64) -> Toom
             for j in 0..count {
                 let g = kernel_point(points, a, j)
                 for i in 0..c {
-                    for p in 0..c / PANEL {
-                        let from = ((first + j) * c + i) * c + p * PANEL
-                        let to = (a * c + p * PANEL) * width + (part * c + i) * PANEL
-                        for k in 0..PANEL { out[to + k] = out[to + k] + g * w[from + k] }
+                    for p in 0..c / panel {
+                        let from = ((first + j) * c + i) * c + p * panel
+                        let to = (a * c + p * panel) * width + (part * c + i) * panel
+                        for k in 0..panel { out[to + k] = out[to + k] + g * w[from + k] }
                     }
                 }
             }
         }
     }
-    Toom { c, taps, dilation, points, parts, w: out, bias: bias.to_vec() }
+    let batch = std.num.max(60 / dilation, 1)
+    Toom { c, taps, dilation, points, parts, batch, w: out, bias: bias.to_vec() }
 }
 
 /// The weight of tap `j` at point `a`: a power of the point, times the scale that point needs.
@@ -91,55 +100,81 @@ fn Toom.run(t: Toom, x: [f32], slope: f32, rows: u64, mut y: [f32], mut room: To
     requires rows % (TILE * t.dilation) == 0 && x.len() >= (rows + (t.taps - 1) * t.dilation) * t.c && y.len() >= rows * t.c
 {
     let grain = TILE * t.dilation
-    let batch = std.num.max(tiles_at_once(t.c) / t.dilation, 1)
     let from: u64 = 0
     while from * grain < rows {
-        let blocks = std.num.min(rows / grain - from, batch)
+        let blocks = std.num.min(rows / grain - from, t.batch)
         let at = from * grain * t.c
         t.batch(x[at..], slope, blocks, mut y[at..at + blocks * grain * t.c], mut room)
         from += blocks
     }
 }
 
-/// Tiles per batch: enough to pay for reading the kernel, few enough to stay in the cache.
-priv fn tiles_at_once(c: u64) -> u64 { if c == 64 { 30 } else { 60 } }
+/// Rows from the values at one point to those at the next: more than a batch has.
+priv const PLANE: u64 = 66
 
+/// Convolves `blocks` tiles of every phase of the dilation.
 priv fn Toom.batch(t: Toom, x: [f32], slope: f32, blocks: u64, mut y: [f32], mut room: ToomRoom) {
-    let (c, d) = (t.c, t.dilation)
+    match t.c {
+        8 => t.batch_wide(8, x, slope, blocks, mut y, mut room),
+        16 => t.batch_wide(16, x, slope, blocks, mut y, mut room),
+        32 => t.batch_wide(32, x, slope, blocks, mut y, mut room),
+        64 => t.batch_wide(64, x, slope, blocks, mut y, mut room),
+        _ => t.batch_wide(128, x, slope, blocks, mut y, mut room),
+    }
+}
+
+@inline(always)
+priv fn Toom.batch_wide(t: Toom, c: u64, x: [f32], slope: f32, blocks: u64, mut y: [f32], mut room: ToomRoom) {
+    match t.dilation {
+        1 => t.batch_of(c, 1, x, slope, blocks, mut y, mut room),
+        3 => t.batch_of(c, 3, x, slope, blocks, mut y, mut room),
+        _ => t.batch_of(c, 5, x, slope, blocks, mut y, mut room),
+    }
+}
+
+/// [[Toom.batch]] for one width and dilation. Each of them gets code of its own: with the sizes known, all
+/// positions inside a tile are constants, and the compiler can tell that they need no checks.
+@inline(always)
+priv fn Toom.batch_of(t: Toom, c: u64, d: u64, x: [f32], slope: f32, blocks: u64, mut y: [f32], mut room: ToomRoom) {
     // Tiles of one phase of the dilation lie side by side, so that a second part can read on into the
     // next tile's row.
     let run = blocks + t.parts - 1
-    let (x_plane, y_plane) = (d * run * c, d * blocks * c)
-    if room.x.len() < t.points * x_plane { room.x = Vec.filled(t.points * x_plane, 0.0) }
-    if room.y.len() < t.points * y_plane { room.y = Vec.filled(t.points * y_plane, 0.0) }
-    if room.none.len() < c { room.none = Vec.filled(c, 0.0) }
+    let plane = PLANE * c
+    // Split.
     for phase in 0..d {
         for b in 0..run {
-            let from = x[(b * TILE * d + phase) * c..]
-            let at = (phase * run + b) * c
-            if t.points == 8 { split8(from, d * c, c, slope, mut room.x, x_plane, at) } else { split6(from, d * c, c, slope, mut room.x, x_plane, at) }
-        }
-    }
-    let size = t.parts * c * c
-    for a in 0..t.points {
-        let w = t.w.view_of()[a * size..(a + 1) * size]
-        if t.parts == 1 {
-            matmul(w, room.none.view_of()[0..c], c, room.x.view_of()[a * x_plane..], c, d * blocks, mut room.y.items.slice_mut(a * y_plane, (a + 1) * y_plane), c)
-        } else {
-            for phase in 0..d {
-                let to = a * y_plane + phase * blocks * c
-                matmul(
-                    w, room.none.view_of()[0..c], t.parts * c, room.x.view_of()[a * x_plane + phase * run * c..], c, blocks,
-                    mut room.y.items.slice_mut(to, to + blocks * c), c,
-                )
+            let (from, to) = ((b * TILE * d + phase) * c, (phase * run + b) * c)
+            if t.points == 8 {
+                split8(x[from..from + 7 * d * c + c], d * c, c, slope, mut room.x.items.slice_mut(to, to + 7 * plane + c), plane)
+            } else {
+                split6(x[from..from + 5 * d * c + c], d * c, c, slope, mut room.x.items.slice_mut(to, to + 5 * plane + c), plane)
             }
         }
     }
+    // Multiply.
+    let size = t.parts * c * c
+    for a in 0..t.points {
+        let w = t.w.view_of()[a * size..(a + 1) * size]
+        // One part takes the phases together, as their tiles follow one another.
+        let (turns, rows): (u64, u64) = if t.parts == 1 { (1, d * blocks) } else { (d, blocks) }
+        for turn in 0..turns {
+            let (from, to) = (a * plane + turn * run * c, a * plane + turn * blocks * c)
+            if c == 8 {
+                eights(w, room.x.view_of()[from..from + (rows + t.parts - 1) * 8], rows, mut room.y.items.slice_mut(to, to + rows * 8))
+            } else {
+                matmul(w, room.none.view_of()[0..c], t.parts * c, room.x.view_of()[from..], c, rows, mut room.y.items.slice_mut(to, to + rows * c), c)
+            }
+        }
+    }
+    // Join.
     for phase in 0..d {
         for b in 0..blocks {
-            let to = (b * TILE * d + phase) * c
-            let at = (phase * blocks + b) * c
-            if t.points == 8 { join8(room.y, y_plane, at, t.bias, mut y[to..], d * c) } else { join6(room.y, y_plane, at, t.bias, mut y[to..], d * c) }
+            let (from, to) = ((phase * blocks + b) * c, (b * TILE * d + phase) * c)
+            if t.points == 8 {
+                join8(room.y.view_of()[from..from + 7 * plane + c], plane, t.bias.view_of()[0..c], c, mut y[to..to + 3 * d * c + c], d * c)
+            } else {
+                join6(room.y.view_of()[from..from + 5 * plane + c], plane, t.bias.view_of()[0..c], c, mut y[to..to + 3 * d * c + c], d * c)
+            }
         }
     }
 }
@@ -148,9 +183,9 @@ priv fn Toom.batch(t: Toom, x: [f32], slope: f32, blocks: u64, mut y: [f32], mut
 @inline(always)
 fn leaky(v: simd<f32, 8>, slope: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(v, v * slope) }
 
-/// The values of eight rows, `step` apart, at eight points. Row `a` of the result lands at `a * plane + at`.
-priv fn split8(x: [f32], step: u64, c: u64, slope: f32, mut out: [f32], plane: u64, at: u64)
-    requires c % 8 == 0 && x.len() >= step * 7 + c && out.len() >= plane * 7 + at + c && step < 65536 && c < 65536 && plane < 16777216 && at < 16777216
+/// The values of eight rows, `step` apart, at eight points, `plane` apart.
+@inline(always)
+priv fn split8(x: [f32], step: u64, c: u64, slope: f32, mut out: [f32], plane: u64) requires x.len() == step * 7 + c && out.len() == plane * 7 + c
 {
     let g = std.simd.f32x8.splat(slope)
     for i in 0..c / 8 {
@@ -163,50 +198,48 @@ priv fn split8(x: [f32], step: u64, c: u64, slope: f32, mut out: [f32], plane: u
         let x5 = leaky(std.simd.f32x8.load_slice(x, step * 5 + k), g)
         let x6 = leaky(std.simd.f32x8.load_slice(x, step * 6 + k), g)
         let x7 = leaky(std.simd.f32x8.load_slice(x, step * 7 + k), g)
-        let to = at + k
-        std.simd.f32x8.store_slice(std.simd.f32x8.fma(x4 - x2, std.simd.f32x8.splat(5.25), x0 - x6), mut out, to)
-        std.simd.f32x8.store_slice(std.simd.f32x8.fma(x3 - x5, std.simd.f32x8.splat(5.25), x7 - x1), mut out, plane * 7 + to)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(x4 - x2, std.simd.f32x8.splat(5.25), x0 - x6), mut out, k)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(x3 - x5, std.simd.f32x8.splat(5.25), x7 - x1), mut out, plane * 7 + k)
         let a = std.simd.f32x8.fma(x4, std.simd.f32x8.splat(-4.25), x2 + x6)
         let b = std.simd.f32x8.fma(x3, std.simd.f32x8.splat(-4.25), x1 + x5)
-        std.simd.f32x8.store_slice(a + b, mut out, plane + to)
-        std.simd.f32x8.store_slice(a - b, mut out, plane * 2 + to)
+        std.simd.f32x8.store_slice(a + b, mut out, plane + k)
+        std.simd.f32x8.store_slice(a - b, mut out, plane * 2 + k)
         let quarter = std.simd.f32x8.splat(0.25)
         let e = std.simd.f32x8.fma(x4, std.simd.f32x8.splat(-1.25), std.simd.f32x8.fma(x2, quarter, x6))
         let mid = x3 * std.simd.f32x8.splat(-2.5)
         let half = std.simd.f32x8.splat(0.5)
         let two = std.simd.f32x8.splat(2.0)
         let f = std.simd.f32x8.fma(x5, two, std.simd.f32x8.fma(x1, half, mid))
-        std.simd.f32x8.store_slice(e + f, mut out, plane * 3 + to)
-        std.simd.f32x8.store_slice(e - f, mut out, plane * 4 + to)
+        std.simd.f32x8.store_slice(e + f, mut out, plane * 3 + k)
+        std.simd.f32x8.store_slice(e - f, mut out, plane * 4 + k)
         let h = std.simd.f32x8.fma(std.simd.f32x8.fma(x4, std.simd.f32x8.splat(-1.25), x2), std.simd.f32x8.splat(4.0), x6)
         let o = std.simd.f32x8.fma(x5, half, std.simd.f32x8.fma(x1, two, mid))
-        std.simd.f32x8.store_slice(h + o, mut out, plane * 5 + to)
-        std.simd.f32x8.store_slice(h - o, mut out, plane * 6 + to)
+        std.simd.f32x8.store_slice(h + o, mut out, plane * 5 + k)
+        std.simd.f32x8.store_slice(h - o, mut out, plane * 6 + k)
     }
 }
 
 /// Four output rows, `step` apart, from the products at eight points.
-priv fn join8(z: [f32], plane: u64, at: u64, bias: [f32], mut y: [f32], step: u64)
-    requires bias.len() % 8 == 0 && z.len() >= plane * 7 + at + bias.len() && y.len() >= step * 3 + bias.len() && step < 65536 && bias.len() < 65536 && plane < 16777216 && at < 16777216
+@inline(always)
+priv fn join8(z: [f32], plane: u64, bias: [f32], c: u64, mut y: [f32], step: u64) requires z.len() == plane * 7 + c && bias.len() == c && y.len() == step * 3 + c
 {
-    for i in 0..bias.len() / 8 {
+    for i in 0..c / 8 {
         let k = i * 8
-        let from = at + k
         let b = std.simd.f32x8.load_slice(bias, k)
-        let z1 = std.simd.f32x8.load_slice(z, plane + from)
-        let z2 = std.simd.f32x8.load_slice(z, plane * 2 + from)
-        let z3 = std.simd.f32x8.load_slice(z, plane * 3 + from)
-        let z4 = std.simd.f32x8.load_slice(z, plane * 4 + from)
-        let z5 = std.simd.f32x8.load_slice(z, plane * 5 + from)
-        let z6 = std.simd.f32x8.load_slice(z, plane * 6 + from)
+        let z1 = std.simd.f32x8.load_slice(z, plane + k)
+        let z2 = std.simd.f32x8.load_slice(z, plane * 2 + k)
+        let z3 = std.simd.f32x8.load_slice(z, plane * 3 + k)
+        let z4 = std.simd.f32x8.load_slice(z, plane * 4 + k)
+        let z5 = std.simd.f32x8.load_slice(z, plane * 5 + k)
+        let z6 = std.simd.f32x8.load_slice(z, plane * 6 + k)
         let (e1, o1, e2, o2, e3, o3) = (z1 + z2, z1 - z2, z3 + z4, z3 - z4, z5 + z6, z5 - z6)
         let two = std.simd.f32x8.splat(2.0)
         let four = std.simd.f32x8.splat(4.0)
         let eight = std.simd.f32x8.splat(8.0)
-        let y0 = std.simd.f32x8.fma(e3, eight, std.simd.f32x8.load_slice(z, from) + e1 + e2)
+        let y0 = std.simd.f32x8.fma(e3, eight, std.simd.f32x8.load_slice(z, k) + e1 + e2)
         let y1 = std.simd.f32x8.fma(o3, four, std.simd.f32x8.fma(o2, two, o1))
         let y2 = std.simd.f32x8.fma(e3, two, std.simd.f32x8.fma(e2, four, e1))
-        let y3 = std.simd.f32x8.fma(o2, eight, o1 + o3) + std.simd.f32x8.load_slice(z, plane * 7 + from)
+        let y3 = std.simd.f32x8.fma(o2, eight, o1 + o3) + std.simd.f32x8.load_slice(z, plane * 7 + k)
         std.simd.f32x8.store_slice(y0 + b, mut y, k)
         std.simd.f32x8.store_slice(y1 + b, mut y, step + k)
         std.simd.f32x8.store_slice(y2 + b, mut y, step * 2 + k)
@@ -215,8 +248,8 @@ priv fn join8(z: [f32], plane: u64, at: u64, bias: [f32], mut y: [f32], step: u6
 }
 
 /// [[split8]] for six rows and six points.
-priv fn split6(x: [f32], step: u64, c: u64, slope: f32, mut out: [f32], plane: u64, at: u64)
-    requires c % 8 == 0 && x.len() >= step * 5 + c && out.len() >= plane * 5 + at + c && step < 65536 && c < 65536 && plane < 16777216 && at < 16777216
+@inline(always)
+priv fn split6(x: [f32], step: u64, c: u64, slope: f32, mut out: [f32], plane: u64) requires x.len() == step * 5 + c && out.len() == plane * 5 + c
 {
     let g = std.simd.f32x8.splat(slope)
     for i in 0..c / 8 {
@@ -227,39 +260,37 @@ priv fn split6(x: [f32], step: u64, c: u64, slope: f32, mut out: [f32], plane: u
         let x3 = leaky(std.simd.f32x8.load_slice(x, step * 3 + k), g)
         let x4 = leaky(std.simd.f32x8.load_slice(x, step * 4 + k), g)
         let x5 = leaky(std.simd.f32x8.load_slice(x, step * 5 + k), g)
-        let to = at + k
         let four = std.simd.f32x8.splat(4.0)
         let five = std.simd.f32x8.splat(-5.0)
-        std.simd.f32x8.store_slice(std.simd.f32x8.fma(x0, four, std.simd.f32x8.fma(x2, five, x4)), mut out, to)
-        std.simd.f32x8.store_slice(std.simd.f32x8.fma(x1, four, std.simd.f32x8.fma(x3, five, x5)), mut out, plane * 5 + to)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(x0, four, std.simd.f32x8.fma(x2, five, x4)), mut out, k)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(x1, four, std.simd.f32x8.fma(x3, five, x5)), mut out, plane * 5 + k)
         let a = std.simd.f32x8.fma(x2, std.simd.f32x8.splat(-4.0), x4)
         let b = std.simd.f32x8.fma(x1, std.simd.f32x8.splat(-4.0), x3)
-        std.simd.f32x8.store_slice(a + b, mut out, plane + to)
-        std.simd.f32x8.store_slice(a - b, mut out, plane * 2 + to)
+        std.simd.f32x8.store_slice(a + b, mut out, plane + k)
+        std.simd.f32x8.store_slice(a - b, mut out, plane * 2 + k)
         let e = x4 - x2
         let f = (x3 - x1) * std.simd.f32x8.splat(2.0)
-        std.simd.f32x8.store_slice(e + f, mut out, plane * 3 + to)
-        std.simd.f32x8.store_slice(e - f, mut out, plane * 4 + to)
+        std.simd.f32x8.store_slice(e + f, mut out, plane * 3 + k)
+        std.simd.f32x8.store_slice(e - f, mut out, plane * 4 + k)
     }
 }
 
 /// [[join8]] for six points.
-priv fn join6(z: [f32], plane: u64, at: u64, bias: [f32], mut y: [f32], step: u64)
-    requires bias.len() % 8 == 0 && z.len() >= plane * 5 + at + bias.len() && y.len() >= step * 3 + bias.len() && step < 65536 && bias.len() < 65536 && plane < 16777216 && at < 16777216
+@inline(always)
+priv fn join6(z: [f32], plane: u64, bias: [f32], c: u64, mut y: [f32], step: u64) requires z.len() == plane * 5 + c && bias.len() == c && y.len() == step * 3 + c
 {
-    for i in 0..bias.len() / 8 {
+    for i in 0..c / 8 {
         let k = i * 8
-        let from = at + k
         let b = std.simd.f32x8.load_slice(bias, k)
-        let z1 = std.simd.f32x8.load_slice(z, plane + from)
-        let z2 = std.simd.f32x8.load_slice(z, plane * 2 + from)
-        let z3 = std.simd.f32x8.load_slice(z, plane * 3 + from)
-        let z4 = std.simd.f32x8.load_slice(z, plane * 4 + from)
+        let z1 = std.simd.f32x8.load_slice(z, plane + k)
+        let z2 = std.simd.f32x8.load_slice(z, plane * 2 + k)
+        let z3 = std.simd.f32x8.load_slice(z, plane * 3 + k)
+        let z4 = std.simd.f32x8.load_slice(z, plane * 4 + k)
         let (e1, o1, e2, o2) = (z1 + z2, z1 - z2, z3 + z4, z3 - z4)
-        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(z, from) + e1 + e2 + b, mut y, k)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(z, k) + e1 + e2 + b, mut y, k)
         std.simd.f32x8.store_slice(std.simd.f32x8.fma(o2, std.simd.f32x8.splat(2.0), o1) + b, mut y, step + k)
         std.simd.f32x8.store_slice(std.simd.f32x8.fma(e2, std.simd.f32x8.splat(4.0), e1) + b, mut y, step * 2 + k)
-        let y3 = std.simd.f32x8.fma(o2, std.simd.f32x8.splat(8.0), o1) + std.simd.f32x8.load_slice(z, plane * 5 + from)
+        let y3 = std.simd.f32x8.fma(o2, std.simd.f32x8.splat(8.0), o1) + std.simd.f32x8.load_slice(z, plane * 5 + k)
         std.simd.f32x8.store_slice(y3 + b, mut y, step * 3 + k)
     }
 }

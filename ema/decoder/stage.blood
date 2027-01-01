@@ -51,8 +51,11 @@ fn Stage.new() -> Stage {
     }
 }
 
+/// The fewest channels that lie side by side. With fewer, every channel is a run of samples of its own.
+const WIDE: u64 = 8
+
 /// How the channels of a stage's output are laid out: `(lanes, width)`.
-fn layout(channels: u64) -> (u64, u64) { if channels >= PANEL { (1, channels) } else { (channels, 1) } }
+fn layout(channels: u64) -> (u64, u64) { if channels >= WIDE { (1, channels) } else { (channels, 1) } }
 
 /// Rows of output a push starts with.
 fn StageWeights.span(w: StageWeights) -> u64 { w.chunk * w.rate }
@@ -183,7 +186,7 @@ fn Stage.emit(mut s: Stage, w: StageWeights, mut next: Feed) {
     let n = std.num.min(s.done[0], std.num.min(s.done[1], s.done[2]))
     for lane in 0..s.sum.lanes {
         let at = next.g.at(lane, next.rows)
-        soften(s.sum.rows(lane, 0, n), 3.0, w.slope, mut next.g.v.items.slice_mut(at, at + n * s.sum.width))
+        soften(s.sum.rows(lane, 0, n), 1.0 / 3.0, w.slope, mut next.g.v.items.slice_mut(at, at + n * s.sum.width))
     }
     next.rows += n
     next.due -= n
@@ -197,15 +200,15 @@ fn Stage.emit(mut s: Stage, w: StageWeights, mut next: Feed) {
 priv fn Rise.run(r: Rise, x: Grid, rate: u64, c_out: u64, blocks: u64, drop: u64, n: u64, mut y: Grid, to: u64, mut tmp: Grid) {
     match r {
         .Wide { m } => {
-            tmp.shape(1, c_out, blocks * rate)
-            m.apply(x.v, x.width, blocks, mut tmp.v, rate * c_out)
+            // The product writes whole panels. What it puts past a narrow row, the next row covers.
+            let step = rate * c_out
+            tmp.shape(1, c_out, (blocks * step + padded(step) - step) / c_out)
+            m.apply(x.v, x.width, blocks, mut tmp.v, step)
             if y.lanes == 1 {
                 copy_rows(tmp, drop, n, mut y, to)
             } else {
-                for lane in 0..y.lanes {
-                    let at = y.at(lane, to)
-                    for i in 0..n { y.v[at + i] = tmp.v[(drop + i) * c_out + lane] }
-                }
+                let (at, cap) = (y.at(0, to), y.cap)
+                deal(tmp.rows(0, drop, n), mut y.v.items.slice_mut(at, at + 3 * cap + n), cap)
             }
         },
         .Narrow { p } => {
@@ -220,5 +223,16 @@ priv fn Rise.run(r: Rise, x: Grid, rate: u64, c_out: u64, blocks: u64, drop: u64
                 }
             }
         },
+    }
+}
+
+/// Gives each of the four channels of `x`, which lie side by side, a run of its own. Runs start `cap` apart.
+priv fn deal(x: [f32], mut y: [f32], cap: u64) requires x.len() % 4 == 0 && x.len() / 4 <= cap && y.len() == 3 * cap + x.len() / 4 {
+    for i in 0..x.len() / 4 {
+        let row = x[i * 4..i * 4 + 4]
+        y[i] = row[0]
+        y[cap + i] = row[1]
+        y[2 * cap + i] = row[2]
+        y[3 * cap + i] = row[3]
     }
 }
