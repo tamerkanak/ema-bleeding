@@ -5,7 +5,9 @@ namespace ema
 priv const BRANCHES: u64 = 3
 priv const DEPTH: u64 = 3
 /// More rows than the slowest branch can trail behind the input, unfinished tiles included.
-priv const SLACK: u64 = 256
+const SLACK: u64 = 128
+/// More rows than the first units of the branches can leave behind.
+priv const LEFT: u64 = 32
 
 /// The transposed convolution. Every output row depends on two neighbouring input rows.
 enum Rise { Wide { m: Packed }, Narrow { p: Planar } }
@@ -92,7 +94,7 @@ fn Stage.reset(mut s: Stage, w: StageWeights, len_in: u64, len: u64, from: u64, 
         s.units[branch * DEPTH].first.lead = start - base
         s.units[branch * DEPTH].skip = out + 8 - base
     }
-    s.x.shape(lanes, width, SLACK)
+    s.x.shape(lanes, width, LEFT)
     s.x_rows = first + 8 - base
     s.x_due = last - first
     let zeros = s.x_rows

@@ -7,8 +7,6 @@ namespace ema
 
 /// Slope of the leaky rectifier in front of almost every convolution.
 const SLOPE: f32 = 0.1
-/// Rows a unit may have to keep between two pushes: the widest reach, and an unfinished tile.
-priv const KEEP: u64 = 72
 
 /// A convolution of the leaky rectification of its input.
 enum Conv { Wide { t: Toom }, Narrow { p: Planar } }
@@ -30,11 +28,16 @@ fn Conv.reach(c: Conv) -> u64 {
     match c { .Wide { t } => t.reach(), .Narrow { p } => p.reach() }
 }
 
+/// Rows a convolution makes at least at a time.
+priv fn Conv.grain(c: Conv) -> u64 {
+    match c { .Wide { t } => t.grain(), .Narrow { .. } => 1 }
+}
+
 /// How many of its remaining outputs a convolution can make from the first `have` rows of `x`. With
 /// all its input there it makes the rest, reading zeros past the end.
 priv fn Conv.ready(c: Conv, at: Cursor, mut x: Grid, have: u64, ended: bool) -> u64 {
     let first = at.lead + c.reach()
-    let grain = match c { .Wide { t } => t.grain(), .Narrow { .. } => 1 }
+    let grain = c.grain()
     if at.left == 0 {
         0
     } else if ended || have >= first + at.left {
@@ -79,8 +82,9 @@ fn Unit.reset(mut u: Unit, w: UnitWeights, lanes: u64, width: u64, len: u64, fro
     let (near, far) = (w.second.reach() / 2, w.first.reach() / 2)
     let (y0, y1) = (from.saturating_sub(near), std.num.min(len, to + near))
     let (x0, x1) = (y0.saturating_sub(far), std.num.min(len, y1 + far))
-    u.x.shape(lanes, width, KEEP)
-    u.y.shape(lanes, width, KEEP)
+    // What a push leaves behind is a convolution's reach and less than a whole tile.
+    u.x.shape(lanes, width, w.first.reach() + w.first.grain())
+    u.y.shape(lanes, width, w.second.reach() + w.second.grain())
     u.second = Cursor { lead: 0, left: to - from }
     u.first = Cursor { lead: 0, left: y1 - y0 }
     u.y_rows = near - (from - y0)

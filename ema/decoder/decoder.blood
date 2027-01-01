@@ -122,7 +122,7 @@ priv fn Decoder.start(d: Decoder, mut s: DecoderState, z: [f32], from: u64, to: 
         len.push(w.length(len[i]))
         let (lanes, width) = layout(w.c_out)
         let chunk = if i + 1 < STAGES { d.stages[i + 1].chunk } else { 0 }
-        s.feeds[i + 1].g.shape(lanes, width, chunk + w.span() + 256)
+        s.feeds[i + 1].g.shape(lanes, width, chunk + w.span() + SLACK)
     }
     let (a, b) = (from * HOP, to * HOP)
     let (x0, x1) = (a.saturating_sub(EDGE), b + EDGE)
