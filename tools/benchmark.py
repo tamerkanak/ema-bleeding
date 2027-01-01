@@ -5,10 +5,11 @@
     python tools/benchmark.py ./ema-bench ema-lightning.safetensors --threads 1 4 --out result.json
 
 Each engine runs in a process of its own for each number of threads. They take turns sentence by sentence, so a
-computer that slows down as it gets warm slows down all of them. The sentences are every twentieth one of
-Freya-TR-Eval (CC BY 4.0), spoken with seed 0 at 48 kHz. A time starts with the written text and ends with the
-last sample, so reading numbers and abbreviations out is part of it; starting the program is not, and has a row
-of its own. Intervals are 95% bootstrap intervals over the sentences.
+computer that slows down as it gets warm slows down all of them. Their order changes, because an engine can be slower
+right after another one. The sentences are every twentieth one of Freya-TR-Eval (CC BY 4.0), spoken with seed 0 at
+48 kHz. A time starts with the written text and ends with the last sample, so reading numbers and abbreviations out
+is part of it; starting the program is not, and has a row of its own. Intervals are 95% bootstrap intervals over the
+sentences.
 """
 import argparse
 import json
@@ -105,6 +106,14 @@ def sentences(step):
     repo, name, revision = SENTENCES
     with open(hf_hub_download(repo, name, repo_type="dataset", revision=revision), encoding="utf-8") as lines:
         return [json.loads(line)["text"] for line in lines][::step]
+
+
+def in_turn(group, i, turn):
+    """The engines in the order in which they speak sentence `i`. Each is first, and comes after each other one, as often
+    as the others."""
+    first = (i // 2 + turn) % len(group)
+    group = group[::-1] if i % 2 else group
+    return group[first:] + group[:first]
 
 
 def column(engine, field):
@@ -206,8 +215,9 @@ def main():
             engine.ask("first", text)
     for turn in range(args.rounds):
         for i, text in enumerate(texts):
-            for engine in engines:
-                engine.measure(i, text)
+            for pair in pairs:
+                for engine in in_turn(pair, i, turn):
+                    engine.measure(i, text)
             print(f"\rround {turn + 1} of {args.rounds}, sentence {i + 1} of {len(texts)}", end="", file=sys.stderr)
     print(file=sys.stderr)
     for engine in engines:
