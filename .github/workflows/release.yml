@@ -14,7 +14,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: ubuntu-24.04, system: linux-x64 }
+          # Linked with musl, the program brings its C library along and runs on every distribution.
+          - { os: ubuntu-24.04, system: linux-x64, target: --target x86_64-unknown-linux-musl }
           - { os: macos-15, system: macos-arm64 }
           - { os: windows-2025, system: windows-x64 }
     runs-on: ${{ matrix.os }}
@@ -25,14 +26,32 @@ jobs:
     env:
       NAME: ema-bleeding-${{ matrix.system }}
       PROGRAM: ema-bleeding${{ matrix.system == 'windows-x64' && '.exe' || '' }}
+      # The SHA-256 of what `--raw "Merhaba!"` writes. It is the same on every system.
+      MERHABA: dfed23df2dbba34d43f0197856b30e4d4567ca0a541db7bffe6f2a2412dd6a47
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/blood
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y -q musl-dev
+      - if: runner.os == 'Windows'
+        name: Make the program bring Microsoft's runtime along
+        shell: pwsh
+        run: |
+          # Blood links with vcruntime140.dll, which a plain Windows does not have. The linker looks into this folder
+          # first, and finds the static libraries there under the names of those that need the DLL.
+          $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $version = (Get-Content "$studio\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
+          $libraries = "$studio\VC\Tools\MSVC\$version\lib\x64"
+          $folder = New-Item -ItemType Directory "$env:RUNNER_TEMP\static-runtime"
+          Copy-Item "$libraries\libcmt.lib" "$folder\msvcrt.lib"
+          Copy-Item "$libraries\libvcruntime.lib" "$folder\vcruntime.lib"
+          "LINK=/LIBPATH:$folder", "_LINK_=/NODEFAULTLIB:libucrt.lib" | Out-File -Append $env:GITHUB_ENV
       - name: Build
         run: |
           mkdir "$NAME"
-          blood build ema_bleeding.main -o "$NAME/$PROGRAM"
+          blood build ema_bleeding.main ${{ matrix.target }} -o "$NAME/$PROGRAM"
           cp LICENSE NOTICE README.md README.tr.md "$NAME"
+          if grep -a -i -q vcruntime140 "$NAME/$PROGRAM"; then echo "::error::The program needs vcruntime140.dll"; exit 1; fi
       - name: Fetch the weights
         run: |
           curl -fsSL --retry 3 -o ema-lightning.safetensors https://huggingface.co/tamerkanak/ema-bleeding/resolve/main/ema-lightning.safetensors
@@ -40,14 +59,16 @@ jobs:
           mv ema-lightning.safetensors "$NAME"
       - name: Say something with what is in the archive
         run: |
-          cd "$NAME"
-          "./$PROGRAM" -o ../hello.wav "Merhaba! Siparişiniz bugün 14.30'da teslim edilecek."
-          test "$(wc -c < ../hello.wav)" -gt 200000
+          "$NAME/$PROGRAM" -o hello.wav "Merhaba! Siparişiniz bugün 14.30'da teslim edilecek."
+          "$NAME/$PROGRAM" --raw -q "Merhaba!" > merhaba.raw
+          python3 -c 'import hashlib, sys; sys.exit(hashlib.sha256(open("merhaba.raw", "rb").read()).hexdigest() != sys.argv[1])' $MERHABA
       - if: runner.os == 'Linux'
-        name: Do the same on an older system
+        name: Do the same on other distributions
         run: |
-          docker run --rm -v "$PWD/$NAME:/app:ro" debian:11-slim /app/ema-bleeding --raw -q "Merhaba!" | wc -c | tee bytes.txt
-          test "$(cat bytes.txt)" -gt 50000
+          for image in debian:11-slim rockylinux:8 alpine:3; do
+            docker run --rm -v "$PWD/$NAME:/app:ro" $image /app/ema-bleeding --raw -q "Merhaba!" | sha256sum | tee sum.txt
+            grep -q $MERHABA sum.txt
+          done
       - name: Pack
         run: |
           if [ "$RUNNER_OS" = Windows ]; then 7z a "$NAME.zip" "$NAME"; else tar -czf "$NAME.tar.gz" "$NAME"; fi
