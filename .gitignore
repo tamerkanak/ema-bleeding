@@ -20,3 +20,9 @@ __pycache__/
 # Audio written while trying things out
 *.wav
 !docs/samples/*.wav
+
+# What the commands in the documentation leave in this folder
+/ema-bleeding
+/ema-bench
+/original/
+/result.json
