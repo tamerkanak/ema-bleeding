@@ -1,0 +1,15 @@
+name: Install Blood
+description: Installs the version of Blood that workspace.blood names.
+runs:
+  using: composite
+  steps:
+    - if: runner.os != 'Windows'
+      uses: anomalyco/blood/.github/actions/setup-blood@e81cbcb1b714fe58b5f7105029795fb684385674 # v0.0.29
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $version = [regex]::Match((Get-Content -Raw workspace.blood), 'toolchain: "([\d.]+)"').Groups[1].Value
+        $root = Join-Path $env:RUNNER_TEMP blood
+        Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+        & "$env:RUNNER_TEMP\install-blood.ps1" -Version $version -InstallRoot $root -NoPathUpdate
+        Join-Path $root bin | Out-File -Append $env:GITHUB_PATH
