@@ -88,12 +88,17 @@ fn decoded(bytes: [u8], name: str) -> str fails { Stop } {
 fn find_weights(args: Cli) -> str needs { std.sys.Host } fails { Stop, std.sys.IoError } {
     if args.weights is .Some(path) { return path.clone() }
     if std.sys.Env.var("EMA_WEIGHTS") is .Some(path) { return path }
-    if (try std.sys.Process.self_path()).ok() is .Some(program) && std.path.parent_view(program) is .Some(folder) {
-        let path = std.path.join(folder, WEIGHTS)
+    if (try std.sys.Process.self_path()).ok() is .Some(program) && beside(std.path.host_flavor(), program) is .Some(path) {
         if std.sys.Fs.exists(path)? { return path }
     }
     if std.sys.Fs.exists(WEIGHTS)? { return WEIGHTS }
     fail Stop { why: "$WEIGHTS is missing. Put it next to the program, or name it with --weights" }
+}
+
+/// Where the weights are if they lie next to `program`, a path of a system with such paths.
+fn beside(system: std.path.PathFlavor, program: str) -> Option<str> {
+    let folder = std.path.parent_view_in(system, program)?
+    .Some(std.path.join_in(system, folder, WEIGHTS))
 }
 
 /// Says `text` and writes the sound part by part, so that a long text needs no more memory than a short one.

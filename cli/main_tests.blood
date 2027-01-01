@@ -1,0 +1,6 @@
+namespace ema_bleeding
+
+test "the weights can lie next to the program on every system" {
+    assert beside(.Posix, "/opt/ema/ema-bleeding") == .Some("/opt/ema/ema-lightning.safetensors")
+    assert beside(.Windows, "C:\\ema\\ema-bleeding.exe") == .Some("C:\\ema\\ema-lightning.safetensors")
+}
