@@ -1,6 +1,7 @@
 name: Benchmark
 
-# Measures this engine and the original package on a GitHub runner. Start it by hand; the table is in the summary.
+# Measures this engine, the original package and its ONNX version on a GitHub runner. Start it by hand; the table is in
+# the summary.
 on:
   workflow_dispatch:
 
@@ -19,12 +20,12 @@ jobs:
           python-version: "3.12"
       - run: |
           pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
-          pip install ema-lightning==1.3.0 normalizer-tr==0.11.1 psutil
+          pip install ema-lightning==1.3.0 normalizer-tr==0.11.1 onnxruntime==1.32.0 psutil
           curl -fsSL --retry 3 -o ema-lightning.safetensors https://huggingface.co/tamerkanak/ema-bleeding/resolve/main/ema-lightning.safetensors
           sha256sum --check tools/weights.sha256
           blood build ema_bench.main -o ema-bench
       - run: |
-          python tools/benchmark.py ./ema-bench ema-lightning.safetensors --threads 1 2 4 --out result.json | tee table.md
+          python tools/benchmark.py ./ema-bench ema-lightning.safetensors --onnx --threads 1 2 4 --out result.json | tee table.md
           cat table.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -1,15 +1,15 @@
 """Measure ema-bleeding against the official PyTorch package on this machine, one request at a time.
 
-    pip install ema-lightning==1.3.0 normalizer-tr==0.11.1 psutil
+    pip install ema-lightning==1.3.0 normalizer-tr==0.11.1 onnxruntime==1.32.0 psutil
     blood build ema_bench.main -o ema-bench
-    python tools/benchmark.py ./ema-bench ema-lightning.safetensors --threads 1 4 --out result.json
+    python tools/benchmark.py ./ema-bench ema-lightning.safetensors --onnx --threads 1 4 --out result.json
 
-Each engine runs in a process of its own for each number of threads. They take turns sentence by sentence, so a
-computer that slows down as it gets warm slows down all of them. Their order changes, because an engine can be slower
-right after another one. The sentences are every twentieth one of Freya-TR-Eval (CC BY 4.0), spoken with seed 0 at
-48 kHz. A time starts with the written text and ends with the last sample, so reading numbers and abbreviations out
-is part of it; starting the program is not, and has a row of its own. Intervals are 95% bootstrap intervals over the
-sentences.
+`--onnx` adds the model on ONNX Runtime, see `onnx_port.py`. Each engine runs in a process of its own for each number
+of threads. They take turns sentence by sentence, so a computer that slows down as it gets warm slows down all of
+them. Their order changes, because an engine can be slower right after another one. The sentences are every twentieth
+one of Freya-TR-Eval (CC BY 4.0), spoken with seed 0 at 48 kHz. A time starts with the written text and ends with the
+last sample, so reading numbers and abbreviations out is part of it; starting the program is not, and has a row of
+its own. Intervals are 95% bootstrap intervals over the sentences.
 """
 import argparse
 import json
@@ -27,22 +27,37 @@ WARM_UP = ["Merhaba, nasılsınız?", "Bugün hava çok güzel, yarın da yağmu
 RATE = 48000
 
 
-def serve(threads):
-    """The official package behind the same questions and answers as `bench/main.blood`."""
+def official(threads):
+    """Two functions of the official package: speak a text, and only its first part. They return the number of samples."""
     import torch
     torch.set_num_threads(threads)
     from ema_lightning import EMA
     tts = EMA("cpu")
+
+    def first(text):
+        stream = tts.stream(text, seed=0)
+        samples = len(next(stream))
+        stream.cancel()
+        return samples
+
+    return lambda text: len(tts.say(text, seed=0).audio), first
+
+
+def onnx(threads, graphs):
+    """The same two functions for the model on ONNX Runtime."""
+    from onnx_port import Port
+    tts = Port(graphs, threads)
+    return lambda text: len(tts.say(text)), lambda text: len(next(tts.stream(text)))
+
+
+def serve(threads, graphs):
+    """An engine in Python behind the same questions and answers as `bench/main.blood`."""
+    say, first = onnx(threads, graphs) if graphs else official(threads)
     print("ready", os.getpid(), flush=True)
     for line in sys.stdin:
         what, text = line.rstrip("\n").split(" ", 1)
         began = time.perf_counter()
-        if what == "first":
-            stream = tts.stream(text, seed=0)
-            samples = len(next(stream))
-            stream.cancel()
-        else:
-            samples = len(tts.say(text, seed=0).audio)
+        samples = first(text) if what == "first" else say(text)
         took = time.perf_counter() - began
         print(took if what == "first" else 0, took, samples, peak_memory(), flush=True)
 
@@ -128,35 +143,36 @@ def interval(statistic, *columns):
     return [float(x) for x in (statistic(*columns), *np.percentile(draws, [2.5, 97.5]))]
 
 
-def report(official, ours, starts):
+def report(groups, starts):
+    """The table. A group holds the engines with the same number of threads, in the order of `starts`, this one last."""
     def ratio(a, b):
         return a.sum() / b.sum()
 
-    rows = [("", "ema-lightning", "ema-bleeding", "ratio (95% interval)")]
-    for a, b in zip(official, ours, strict=True):
-        long_a, long_b = (np.array([e.seconds[i] for i in sorted(e.seconds)]) for e in (a, b))
-        with_threads = f"{a.threads} thread" + "s" * (a.threads > 1)
-        times = [column(e, "whole") for e in (a, b)]
-        low = interval(ratio, *times)
-        rows.append((f"Speed, {with_threads}", f"{ratio(long_a, times[0]):.1f}× real time",
-                     f"{ratio(long_b, times[1]):.1f}× real time", f"{low[0]:.1f} ({low[1]:.1f}–{low[2]:.1f})"))
-        first = [column(e, "first") for e in (a, b)]
-        low = interval(ratio, *first)
-        rows.append((f"First sound, {with_threads}", f"{np.median(first[0]) * 1000:.0f} ms",
-                     f"{np.median(first[1]) * 1000:.0f} ms", f"{low[0]:.1f} ({low[1]:.1f}–{low[2]:.1f})"))
-        cpu = [np.array([np.mean(e.cpu[i]) for i in sorted(e.cpu)]) for e in (a, b)]
-        low = interval(ratio, *cpu)
-        rows.append((f"Processor time per second of speech, {with_threads}", f"{ratio(cpu[0], long_a) * 1000:.0f} ms",
-                     f"{ratio(cpu[1], long_b) * 1000:.0f} ms", f"{low[0]:.1f} ({low[1]:.1f}–{low[2]:.1f})"))
-        rows.append((f"Peak memory, {with_threads}", f"{a.memory / 2**20:.0f} MB", f"{b.memory / 2**20:.0f} MB",
-                     f"{a.memory / b.memory:.1f}"))
+    def add(what, cells, columns):
+        """A row of cells. The columns hold what took the engines time, one number per sentence."""
+        intervals = [interval(ratio, other, columns[-1]) for other in columns[:-1]]
+        rows.append((what, *cells, *(f"{middle:.1f} ({low:.1f}–{high:.1f})" for middle, low, high in intervals)))
+
+    names = [e.name for e in groups[0]]
+    to = [f" to {name}" if len(names) > 2 else "" for name in names[:-1]]
+    rows = [("", *names, *(f"ratio{name} (95% interval)" for name in to)), ("---",) * (2 * len(names))]
+    for group in groups:
+        threads = f"{group[0].threads} thread" + "s" * (group[0].threads > 1)
+        seconds = [np.array([e.seconds[i] for i in sorted(e.seconds)]) for e in group]
+        whole, first = ([column(e, field) for e in group] for field in ("whole", "first"))
+        cpu = [np.array([np.mean(e.cpu[i]) for i in sorted(e.cpu)]) for e in group]
+        add(f"Speed, {threads}", [f"{ratio(s, t):.1f}× real time" for s, t in zip(seconds, whole, strict=True)], whole)
+        add(f"First sound, {threads}", [f"{np.median(t) * 1000:.0f} ms" for t in first], first)
+        add(f"Processor time per second of speech, {threads}",
+            [f"{ratio(t, s) * 1000:.0f} ms" for s, t in zip(seconds, cpu, strict=True)], cpu)
+        rows.append((f"Peak memory, {threads}", *(f"{e.memory / 2**20:.0f} MB" for e in group),
+                     *(f"{e.memory / group[-1].memory:.1f}" for e in group[:-1])))
     start = [np.median(s) for s in starts]
-    rows.append(("Time to start", f"{start[0]:.2f} s", f"{start[1]:.2f} s", f"{start[0] / start[1]:.0f}"))
-    rows.insert(1, ("---",) * 4)
+    rows.append(("Time to start", *(f"{s:.2f} s" for s in start), *(f"{s / start[-1]:.0f}" for s in start[:-1])))
     return "\n".join("| " + " | ".join(row) + " |" for row in rows)
 
 
-def machine():
+def machine(packages):
     from importlib.metadata import version
     name = platform.processor()
     if sys.platform == "win32":
@@ -168,22 +184,24 @@ def machine():
             name = next((line.split(":")[1].strip() for line in lines if line.startswith("model name")), name)
     return {"processor": name, "cores": psutil.cpu_count(logical=False), "threads": psutil.cpu_count(),
             "memory_gb": round(psutil.virtual_memory().total / 2**30), "system": platform.platform(),
-            "python": platform.python_version(), "ema-lightning": version("ema-lightning"), "torch": version("torch")}
+            "python": platform.python_version(), **{name: version(name) for name in packages}}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("program", nargs="?", help="the built ema-bench")
     parser.add_argument("weights", nargs="?", help="ema-lightning.safetensors")
+    parser.add_argument("--onnx", action="store_true", help="measure the model on ONNX Runtime too")
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--step", type=int, default=20, help="take every STEP-th sentence")
     parser.add_argument("--starts", type=int, default=5)
     parser.add_argument("--out", help="write every measurement to this JSON file")
     parser.add_argument("--serve", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--graphs", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve:
-        return serve(args.serve)
+        return serve(args.serve, args.graphs)
     if not args.weights:
         parser.error("name the built ema-bench and the weight file")
     from huggingface_hub import hf_hub_download
@@ -191,40 +209,47 @@ def main():
         hf_hub_download("canberkkkkkk/ema-lightning", name)
     texts = sentences(args.step)
 
-    def official(threads):
-        return Engine("ema-lightning", threads, [sys.executable, __file__, "--serve", str(threads)])
+    commands = {"ema-lightning": lambda threads: [sys.executable, __file__, "--serve", threads]}
+    packages = ["ema-lightning", "torch"]
+    if args.onnx:
+        import onnx_port
+        graphs = onnx_port.download()
+        commands["ema-lightning-onnx"] = lambda threads: [sys.executable, __file__, "--serve", threads, "--graphs", graphs]
+        packages.append("onnxruntime")
+    commands["ema-bleeding"] = lambda threads: [os.path.abspath(args.program), os.path.abspath(args.weights), threads]
 
-    def ours(threads):
-        return Engine("ema-bleeding", threads, [os.path.abspath(args.program), os.path.abspath(args.weights), str(threads)])
+    def start(name, threads):
+        return Engine(name, threads, commands[name](str(threads)))
 
     # The official package tries batch sizes the first time it speaks and keeps the best one for good.
-    engine = official(args.threads[-1])
+    engine = start("ema-lightning", args.threads[-1])
     engine.ask("say", WARM_UP[0])
     engine.close()
-    starts = ([], [])
+    starts = [[] for _ in commands]
     for _ in range(args.starts):
-        for make, into in zip((official, ours), starts, strict=True):
-            engine = make(args.threads[-1])
+        for name, into in zip(commands, starts, strict=True):
+            engine = start(name, args.threads[-1])
             into.append(engine.start)
             engine.close()
-    pairs = [(official(t), ours(t)) for t in args.threads]
-    engines = [e for pair in pairs for e in pair]
+    groups = [[start(name, threads) for name in commands] for threads in args.threads]
+    engines = [e for group in groups for e in group]
     for text in WARM_UP:
         for engine in engines:
             engine.ask("say", text)
             engine.ask("first", text)
     for turn in range(args.rounds):
         for i, text in enumerate(texts):
-            for pair in pairs:
-                for engine in in_turn(pair, i, turn):
+            for group in groups:
+                for engine in in_turn(group, i, turn):
                     engine.measure(i, text)
             print(f"\rround {turn + 1} of {args.rounds}, sentence {i + 1} of {len(texts)}", end="", file=sys.stderr)
     print(file=sys.stderr)
     for engine in engines:
         engine.close()
-    table = report(*zip(*pairs, strict=True), starts)
-    about = machine()
-    print(f"{about['processor']}, {about['cores']} cores, {about['memory_gb']} GB, {about['system']}; PyTorch {about['torch']}")
+    table = report(groups, starts)
+    about = machine(packages)
+    print(f"{about['processor']}, {about['cores']} cores, {about['memory_gb']} GB, {about['system']}; "
+          + ", ".join(f"{name} {about[name]}" for name in packages))
     print(f"{len(texts)} sentences, {sum(engines[0].seconds.values()):.0f} s of speech, {args.rounds} rounds\n\n{table}")
     if args.out:
         fields = ("name", "threads", "start", "memory", "seconds", "whole", "first", "cpu")
