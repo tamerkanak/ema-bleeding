@@ -27,9 +27,9 @@ them. It runs the same weights and makes the same sound, with much less work:
 
 That is about 5 times as fast as PyTorch and twice as fast as ONNX Runtime, in less memory than either.
 
-On a new server processor, where PyTorch has faster instructions to use, the lead over PyTorch is 2.7 to 3.5 times, and
-the memory a twelfth. ONNX Runtime was not measured there. [How this was measured](docs/benchmarks.md), and how to
-measure your own computer.
+On a new server processor, where the other two have faster instructions to use, it is 2.7 to 3.9 times as fast as
+PyTorch and 1.5 to 1.6 times as fast as ONNX Runtime. [How this was measured](docs/benchmarks.md), and how to measure your own
+computer.
 
 **Listen to it** [on Hugging Face](https://huggingface.co/tamerkanak/ema-bleeding#listen), or download the samples:
 [a delivery notice](docs/samples/kargo.wav), [a story](docs/samples/liman.wav), [a question](docs/samples/soru.wav).

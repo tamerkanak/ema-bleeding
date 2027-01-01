@@ -22,8 +22,8 @@ altındaki matris çekirdekleri. Aynı ağırlıkları çalıştırır, aynı se
 
 Yani PyTorch'tan yaklaşık 5 kat, ONNX Runtime'dan 2 kat hızlı ve ikisinden de az bellek kullanıyor.
 
-PyTorch'un daha hızlı komutlar kullanabildiği yeni bir sunucu işlemcisinde PyTorch'a karşı fark 2,7–3,5 kat, bellek
-kullanımı on ikide bir. ONNX Runtime orada ölçülmedi.
+Diğer ikisinin daha hızlı komutlar kullanabildiği yeni bir sunucu işlemcisinde PyTorch'tan 2,7–3,9 kat, ONNX Runtime'dan
+1,5–1,6 kat hızlı.
 [Nasıl ölçüldüğü](docs/benchmarks.md) ve kendi bilgisayarınızda nasıl ölçeceğiniz ayrı bir sayfada (İngilizce).
 
 **Dinleyin:** [Hugging Face sayfasında](https://huggingface.co/tamerkanak/ema-bleeding#listen) ya da örnekleri indirerek:
