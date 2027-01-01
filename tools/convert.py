@@ -2,25 +2,26 @@
 
     python tools/convert.py ema.pt decoder.pt ema-lightning.safetensors
 
-The conversion is lossless: every tensor stays float32. Three things change.
+The conversion is lossless: every tensor stays float32. Three things change, and the same checkpoints give the same
+bytes on every computer.
 
 * Layout. Dense kernels are stored [in, out] and convolution kernels [tap, in, out], so the engine can
   copy sixteen outputs at a time straight into its packed panels.
-* Weight norm. The decoder stores each kernel as a direction and a length; they are multiplied here once,
-  exactly as the official loader does it.
+* Weight norm. The decoder stores each kernel as a direction and a length. They are multiplied here once, in
+  double precision, and rounded at the end.
 * Container. The checkpoints are pickles. The output is safetensors, which holds numbers and a JSON header
   and cannot run code when it is opened.
 
-Needs torch and safetensors. The checkpoints are at https://huggingface.co/canberkkkkkk/ema-lightning.
+Needs torch. The checkpoints are at https://huggingface.co/canberkkkkkk/ema-lightning.
 """
 import argparse
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 
 import torch
-from safetensors.torch import save_file
 
 FORMAT = "ema-bleeding/1"
 OFFICIAL = {
@@ -34,12 +35,17 @@ def sha256(path):
 
 
 def fuse_weight_norm(sd):
-    """weight = g * v / |v|, the length taken over everything but the first axis."""
+    """weight = g * v / |v|, the length taken over everything but the first axis.
+
+    How torch rounds a norm depends on the processor. Squares of float32 values are exact in double precision, and
+    fsum adds them up without rounding, so this gives the same weights everywhere.
+    """
     out = {}
     for key, value in sd.items():
         if key.endswith("weight_g"):
-            v = sd[key[:-1] + "v"]
-            out[key[:-2]] = value * v / v.norm(dim=tuple(range(1, v.dim())), keepdim=True)
+            v = sd[key[:-1] + "v"].double()
+            length = [math.sqrt(math.fsum(squares)) for squares in (v * v).flatten(1).tolist()]
+            out[key[:-2]] = value.double() * v / torch.tensor(length, dtype=torch.float64).view_as(value)
         elif not key.endswith("weight_v"):
             out[key] = value
     return out
@@ -64,6 +70,18 @@ def convert(acoustic, decoder):
     tensors = dict(acoustic["ema"])
     tensors.update({"decoder." + k: v for k, v in fuse_weight_norm(decoder["G"]).items()})
     return {k: engine_layout(k, v).to(torch.float32).contiguous().clone() for k, v in tensors.items()}
+
+
+def save(tensors, metadata, path):
+    """Write a safetensors file. The package of that name puts the metadata in another order every time."""
+    header, parts, at = {"__metadata__": metadata}, [], 0
+    for name in sorted(tensors):
+        parts.append(tensors[name].numpy().astype("<f4").tobytes())
+        header[name] = {"dtype": "F32", "shape": list(tensors[name].shape), "data_offsets": [at, at + len(parts[-1])]}
+        at += len(parts[-1])
+    text = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 8)
+    Path(path).write_bytes(len(text).to_bytes(8, "little") + text + b"".join(parts))
 
 
 def check(cfg, dec):
@@ -101,7 +119,7 @@ def main():
         "times": json.dumps([float(t) for t in acoustic["cfg"]["distilled"]["times"]]),
         **{"sha256." + re.sub(r"\W", "_", name): digest for name, digest in hashes.items()},
     }
-    save_file(tensors, args.out, metadata=metadata)
+    save(tensors, metadata, args.out)
     count = sum(t.numel() for t in tensors.values())
     print(f"{args.out}: {len(tensors)} tensors, {count:,} float32 values, {Path(args.out).stat().st_size:,} bytes")
 
