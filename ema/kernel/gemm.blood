@@ -72,8 +72,7 @@ fn matmul(w: [f32], bias: [f32], n: u64, x: [f32], xs: u64, rows: u64, mut y: [f
 }
 
 /// Inputs that are added up before their sum joins that of the others. Every addition rounds, and the
-/// larger a sum has grown, the more is lost. Parts lose about half as much as one long sum, which puts
-/// the sampler's results closer to the exact ones than PyTorch's are.
+/// larger a sum has grown, the more is lost. Parts lose about half as much as one long sum.
 priv const PART: u64 = 64
 
 /// `a, c += x * w` for one input and sixteen columns.

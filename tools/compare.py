@@ -5,23 +5,22 @@
 
 The program must find its weights, next to it or through EMA_WEIGHTS; `ema.pt` and `decoder.pt` are the checkpoints
 they were converted from. The sentences are the 495 of Freya-TR-Eval (CC BY 4.0), and for the text also made-up ones
-full of dates, prices, phone numbers and the like. The sound is compared as 16-bit samples at 48 kHz, seed 0. PyTorch's
-own samples depend a little on the number of threads, so the official package is also compared with itself: four threads
-with one.
+full of dates, prices, phone numbers and the like.
+
+Both engines round, each in its own way, and PyTorch rounds differently on another number of threads. So each is
+compared with the exact sound: what the official model computes in double precision. All sound is compared as 16-bit
+samples at 48 kHz, seed 0.
 """
 import argparse
 import json
 import random
 import subprocess
 
+from original import Exact, official  # first, because it sets up torch
+
 import numpy as np
 import torch
 from huggingface_hub import hf_hub_download
-
-from ema_lightning.api import EMA
-from ema_lightning.decoder import load_decoder
-from ema_lightning.frontend import Frontend
-from ema_lightning.model import load_acoustic
 
 WORDS = """bugün yarın dün akşam sabah hemen sonra önce çok daha en güzel büyük küçük yeni eski ev okul iş yol araba
 kitap su hava İstanbul Ankara İzmir Türkiye Ayşe Mehmet Ali'nin Ankara'da İstanbul'a geldi gitti aldı verdi oldu var
@@ -106,37 +105,66 @@ def compare_text(program, front, sentences, name, show):
         print(f"  {text}\n    ema-lightning {a}\n    ema-bleeding     {b}")
 
 
-def ratio(signal, noise):
-    return 10 * np.log10((signal.astype(np.float64) ** 2).sum() / max((noise.astype(np.float64) ** 2).sum(), 1e-30))
+def sixteen(audio):
+    return (np.clip(audio, -1, 1) * 32767).round().astype(np.int32)
 
 
-def compare_sound(program, parts, sentences):
+@torch.no_grad()
+def exact(tts, engine, text):
+    """The samples of `text` in double precision, every piece decoded as a whole."""
+    parts = []
+    for piece in tts._pieces(text, 1.0, 0):
+        engine.plan([piece], 1.0)
+        engine.think([piece])
+        parts += [engine.decode([(piece, (0, piece.frames))])[0].numpy(), np.zeros(round(piece.pause * 48000))]
+    return np.concatenate(parts)
+
+
+class Gap:
+    """How far samples are from those they should be."""
+
+    def __init__(self):
+        self.steps, self.decibels = np.zeros(65536, np.int64), []
+
+    def add(self, got, want, signal):
+        if len(got) != len(want):
+            raise SystemExit(f"{len(got)} samples instead of {len(want)}")
+        self.steps += np.bincount(np.abs(got - want), minlength=65536)
+        noise = got / 32767 - signal
+        self.decibels.append(10 * np.log10((signal ** 2).sum() / max((noise ** 2).sum(), 1e-30)))
+
+    def __str__(self):
+        share, (least, low, middle) = 100 * self.steps / self.steps.sum(), np.percentile(self.decibels, [0, 1, 50])
+        return (f"{share[0]:.2f}% of the samples are equal, {share[1]:.2f}% one step apart, {share[2:].sum():.3f}% further, at most "
+                f"{np.flatnonzero(self.steps)[-1]} steps; signal to noise {middle:.1f} dB, in the worst 1% of sentences under "
+                f"{low:.1f} dB, least {least:.1f} dB")
+
+
+def compare_sound(program, ema, decoder, sentences):
     voices = {}
     for threads in (4, 1):
         # The package works in a thread of its own, which keeps the number that is set when it first speaks.
         torch.set_num_threads(threads)
-        voices[threads] = EMA._from_parts(*parts, "cpu")
+        voices[threads] = official(ema, decoder)
         voices[threads].say("Merhaba.", seed=0)
-
-    def official(text, threads):
-        audio = voices[threads].say(text, seed=0).audio
-        return audio, (np.clip(audio, -1, 1) * 32767).round().astype(np.int32)
-
-    names = ("ema-bleeding", "ema-lightning on one thread", "ema-lightning, rounded to 16 bits")
-    steps, noise = np.zeros((3, 65536), np.int64), [[], [], []]
+    torch.set_num_threads(4)
+    engine = Exact(ema, decoder)
+    names = ("ema-bleeding", "ema-lightning on four threads", "ema-lightning on one thread", "the exact sound itself, rounded to 16 bits")
+    gaps, direct, closer, seconds = [Gap() for _ in names], Gap(), 0, 0
     for text in sentences:
-        want, rounded = official(text, 4)
+        signal = exact(voices[4], engine, text)
         made = subprocess.run([program, "--raw", "--quiet", text], stdout=subprocess.PIPE, check=True).stdout
-        for i, got in enumerate((np.frombuffer(made, "<i2").astype(np.int32), official(text, 1)[1], rounded)):
-            if len(got) != len(rounded):
-                raise SystemExit(f"{len(got)} samples instead of {len(rounded)}: {text}")
-            steps[i] += np.bincount(np.abs(got - rounded), minlength=65536)
-            noise[i].append(ratio(want, got / 32767 - want))
-    print(f"Sound: {len(sentences)} sentences, {steps[0].sum() / 48000:.0f} s, against ema-lightning on four threads")
-    for name, step, db in zip(names, steps, noise, strict=True):
-        share = 100 * step / step.sum()
-        print(f"  {name}: {share[0]:.2f}% of the 16-bit samples are equal, {share[1]:.2f}% differ by one step, {share[2:].sum():.3f}% by"
-              f" more, at most by {np.flatnonzero(step)[-1]}; signal to noise {np.median(db):.1f} dB, least {min(db):.1f} dB")
+        ours, *theirs = np.frombuffer(made, "<i2").astype(np.int32), *(voices[n].say(text, seed=0).audio for n in (4, 1))
+        for gap, got in zip(gaps, (ours, *map(sixteen, theirs), sixteen(signal)), strict=True):
+            gap.add(got, sixteen(signal), signal)
+        direct.add(ours, sixteen(theirs[0]), theirs[0].astype(np.float64))
+        closer += gaps[0].decibels[-1] > gaps[1].decibels[-1]
+        seconds += len(signal) / 48000
+    print(f"Sound: {len(sentences)} sentences, {seconds:.0f} s, against the official model in double precision")
+    for name, gap in zip(names, gaps, strict=True):
+        print(f"  {name}: {gap}")
+    print(f"  ema-bleeding is the closer one in {closer} sentences")
+    print(f"ema-bleeding against ema-lightning on four threads: {direct}")
 
 
 def main():
@@ -152,12 +180,11 @@ def main():
                            revision="1c30761fce1b60997bb82fdf88b86dafefad0f72")
     with open(path, encoding="utf-8") as lines:
         sentences = [json.loads(line)["text"] for line in lines]
-    model = load_acoustic(args.ema, "cpu")
-    front = Frontend(model.vocab)
+    front = official(args.ema, args.decoder)._frontend
     compare_text(args.program, front, sentences, "Freya-TR-Eval", args.show)
     if args.made_up:
         compare_text(args.program, front, made_up(args.made_up), "Made-up sentences", args.show)
-    compare_sound(args.program, (model, load_decoder(args.decoder, "cpu"), front), sentences[::args.step])
+    compare_sound(args.program, args.ema, args.decoder, sentences[::args.step])
 
 
 if __name__ == "__main__":
