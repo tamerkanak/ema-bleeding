@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "ema_bleeding.main"
-    deps: [Dep { name: "ema", caps: [.Fs] }]
+    deps: [Dep { name: "ema", caps: [.Fs, .Scheduler] }]
     windows: Windows {
         product: "EMA Bleeding"
         description: "Turkish text to speech"

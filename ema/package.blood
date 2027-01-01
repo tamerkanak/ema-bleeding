@@ -3,6 +3,6 @@
 Package {
     name: "ema"
     version: "0.1.0"
-    caps: [.Fs]
+    caps: [.Fs, .Scheduler]
     test_caps: [.Fs, .Env, .Stdio, .Scheduler]
 }
