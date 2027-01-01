@@ -23,7 +23,7 @@ RIGHT = WIDTH - LEFT
 LANES, LABEL, GAP = 186, 52, 30
 # Shapes are drawn this much larger and then reduced, which makes their edges smooth.
 SMOOTH = 4
-MADE_WITH = {"ema-bleeding": "written in Blood", "ema-lightning": "PyTorch"}
+MADE_WITH = {"ema-bleeding": "written in Blood", "ema-lightning": "PyTorch", "ema-lightning-onnx": "ONNX Runtime"}
 
 
 class Lane:
@@ -137,7 +137,8 @@ class Chart:
                     draw.line([(LEFT + i * SQUARE, lane.top), (LEFT + i * SQUARE, lane.top + lane.height)], colour)
                 for i in range(0, lane.height // SQUARE + 1, step):
                     draw.line([(LEFT, lane.top + i * SQUARE), (RIGHT, lane.top + i * SQUARE)], colour)
-            x = write(image, LEFT, lane.top - 15, lane.name, 34, 600)
+            # The same model twice: what it runs on tells its lanes apart.
+            x = write(image, LEFT, lane.top - 15, lane.name.removesuffix("-onnx"), 34, 600)
             write(image, x + 12, lane.top - 15, MADE_WITH[lane.name], 29, 400, MUTED)
         write(image, LEFT, self.size[1] - 24, self.note, 24, 400, MUTED)
         return image
@@ -237,7 +238,8 @@ def main():
         result = json.load(file)
     threads = max(e["threads"] for e in result["engines"])
     engines = [e for e in result["engines"] if e["threads"] == threads]
-    starts = dict(zip(("ema-lightning", "ema-bleeding"), map(np.median, result["starts"]), strict=True))
+    names = dict.fromkeys(e["name"] for e in result["engines"])
+    starts = dict(zip(names, map(np.median, result["starts"]), strict=True))
     engines.sort(key=lambda e: sum(np.median(times) for times in e["whole"].values()))
     height = SQUARE * (8 if len(engines) < 3 else 6)
     lanes = [Lane(engine, starts[engine["name"]], LANES + LABEL + i * (height + LABEL + GAP), height)
