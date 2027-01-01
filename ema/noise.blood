@@ -1,5 +1,6 @@
-/// The starting noise of the four steps: the numbers PyTorch draws on a CPU for the same seed, bit for
-/// bit, so a seed names the same reading of a sentence here and in the official package.
+/// The starting noise of the four steps: the numbers PyTorch draws on a CPU for the same seed, so a seed
+/// names the same reading of a sentence here and in the official package. They are equal bit for bit to
+/// those of a processor with AVX2. With AVX-512 or on ARM, PyTorch rounds some of them differently.
 namespace ema
 
 /// The Mersenne Twister, seeded the way PyTorch seeds it: with the low 32 bits.

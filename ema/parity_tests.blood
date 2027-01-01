@@ -92,7 +92,8 @@ test "the sampler matches the official package" {
         while r.has("$i.ids") {
             let t = r.shape("$i.fw")?[0]
             let start = r.read("$i.noise", [4, t, LATENT])?
-            assert start == noise(0, 4 * t * LATENT)
+            // PyTorch rounds the last digit differently on processors with AVX-512 and on ARM.
+            assert largest_gap(start, noise(0, 4 * t * LATENT)) < 0.000005
             let cond = r.read("$i.cond", [t, D])?
             let began = std.perf.now_ns()
             let latents = sampler.run(cond, start, 4)
