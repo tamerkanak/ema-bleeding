@@ -1,3 +1,8 @@
 * text=auto eol=lf
 *.wav binary
 *.safetensors binary
+
+# GitHub does not know Blood yet. Rust's colours suit it best, but it is not Rust. So neither these files nor the
+# Python tools count as the language of the project.
+*.blood linguist-language=Rust -linguist-detectable
+*.py -linguist-detectable
