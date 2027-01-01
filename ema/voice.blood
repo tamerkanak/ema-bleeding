@@ -14,6 +14,8 @@ pub struct Voice { text: TextEncoder, duration: Duration, aligner: Aligner, samp
     /// Chooses among many ways to say the same text. The same seed on the same number of threads always
     /// gives the same samples; another number of threads changes them by rounding only.
     pub seed: u64 = 0,
+    /// Samples per second: 48000, 24000, 16000 or 8000.
+    pub rate: u64 = SAMPLE_RATE,
     /// How many threads work at the same time. 0 takes half of the processors, which is as many as there
     /// are cores on most computers.
     pub threads: u64 = 0,
@@ -30,6 +32,7 @@ pub struct Speech {
     piece: u64, latents: Vec<f32>, at: u64,
     begun: bool,
     shares: Vec<Share>,
+    low: Resampler,
 }
 
 /// The run of frames that one thread decodes.
@@ -57,7 +60,7 @@ pub fn Voice.open(path: str) -> Voice needs { std.sys.Fs } fails { std.sys.IoErr
     }
 }
 
-/// Says `text` and gives all of its samples: one channel, [[SAMPLE_RATE]] per second, from -1 to 1.
+/// Says `text` and gives all of its samples: one channel, `settings.rate` per second, from -1 to 1.
 pub fn Voice.say(v: Voice, text: str, settings: Settings) -> Vec<f32> needs { std.tasks.Tasks } fails { BadSettings } {
     let speech = v.speech(text, settings)?
     let all: Vec<f32> = []
@@ -67,12 +70,13 @@ pub fn Voice.say(v: Voice, text: str, settings: Settings) -> Vec<f32> needs { st
 
 /// Prepares `text`, without making any sound yet.
 pub fn Voice.speech(v: Voice, text: str, settings: Settings) -> Speech needs { std.tasks.Tasks } fails { BadSettings } {
-    let Settings { speed, seed, threads } = settings
+    let Settings { speed, seed, threads, rate } = settings
     if !(speed >= 0.25 && speed <= 4.0) { fail BadSettings { why: "speed must be from 0.25 to 4, not $speed" } }
     let width = std.tasks.Tasks.width()
     Speech {
         speed, seed, threads: if threads == 0 { (width + 1) / 2 } else { std.num.min(threads, width) },
         pieces: pieces(spoken(text), speed), piece: 0, latents: [], at: 0, begun: false, shares: [],
+        low: Resampler.new(rate)?,
     }
 }
 
@@ -92,7 +96,9 @@ pub fn Speech.next(mut s: Speech, v: Voice) -> Option<Vec<f32>> needs { std.task
         s.piece += 1
         s.at = 0
     }
-    .Some(out)
+    let low = s.low.push(move out)
+    if s.piece == s.pieces.len() { low.append_copy(s.low.finish()) }
+    .Some(low)
 }
 
 /// The latents of the piece `text`, the `i`th of a speech.

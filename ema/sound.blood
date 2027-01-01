@@ -1,0 +1,90 @@
+/// Lower sample rates, and samples as the bytes of a WAV file.
+namespace ema
+
+/// Turns 48 kHz audio into a lower rate, part by part. Where the parts are cut changes nothing.
+struct Resampler {
+    /// How many samples come in for each one that goes out.
+    factor: u64,
+    /// A low-pass filter: a sinc under a Blackman window.
+    taps: Vec<f32>,
+    /// The input that is still needed. The next output is centred on `kept[REACH * factor]`.
+    kept: Vec<f32>,
+}
+
+/// How many samples of the output the filter reaches to either side.
+priv const REACH: u64 = 32
+
+/// A converter to `rate`, which is 48000, 24000, 16000 or 8000.
+fn Resampler.new(rate: u64) -> Resampler fails { BadSettings } {
+    let factor: u64 = match rate {
+        48000 => 1,
+        24000 => 2,
+        16000 => 3,
+        8000 => 6,
+        _ => { fail BadSettings { why: "the rate must be 48000, 24000, 16000 or 8000, not $rate" } },
+    }
+    let half = REACH * factor
+    let cutoff = 0.9 / factor.to_f64()
+    let taps: Vec<f64> = []
+    for i in 0..2 * half + 1 {
+        let x = std.f64.PI * cutoff * (i.to_f64() - half.to_f64())
+        let turn = std.f64.PI * i.to_f64() / half.to_f64()
+        let window = 0.42 - 0.5 * std.f64.cos(turn) + 0.08 * std.f64.cos(2.0 * turn)
+        taps.push(window * if i == half { 1.0 } else { std.f64.sin(x) / x })
+    }
+    let sum: f64 = 0.0
+    for t in taps { sum = sum + t }
+    // Silence comes before the first sample.
+    Resampler { factor, taps: [(t / sum).to_f32() for t in taps], kept: Vec.filled(half, 0.0) }
+}
+
+/// The output that the samples up to the end of `x` decide.
+fn Resampler.push(mut r: Resampler, move x: Vec<f32>) -> Vec<f32> {
+    if r.factor == 1 { return x }
+    r.kept.append_copy(x)
+    let last = r.taps.len() - 1
+    let out: Vec<f32> = Vec.with_capacity(x.len() / r.factor + 1)
+    let at: u64 = 0
+    while at + last < r.kept.len() {
+        out.push(dot(r.kept.view_of()[at..at + last], r.taps.view_of()[0..last]) + r.kept[at + last] * r.taps[last])
+        at += r.factor
+    }
+    r.kept = r.kept.slice(at, r.kept.len())
+    out
+}
+
+/// The rest of the output, once all input is there. Silence follows the last sample.
+fn Resampler.finish(mut r: Resampler) -> Vec<f32> {
+    if r.factor == 1 { return [] }
+    r.push(Vec.filled(REACH * r.factor, 0.0))
+}
+
+/// Samples as 16-bit integers, lower byte first, which is how a WAV file holds them.
+pub fn pcm16(samples: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(2 * samples.len())
+    for x in samples {
+        out.push_u16_le(std.f32.round_ties_even(std.f32.clamp(x, -1.0, 1.0) * 32767.0).to_i16().to_u16())
+    }
+    out
+}
+
+/// The first 44 bytes of a WAV file with one channel. `samples` samples from [[pcm16]] follow them.
+pub fn wav_header(samples: u64, rate: u64) -> Vec<u8> requires rate < 1000000 {
+    // The file has 32 bits for a size. A longer one says the most it can, and players read to the end.
+    let size = std.num.min(samples, 0x7fffffff - 18) * 2
+    let out: Vec<u8> = Vec.with_capacity(44)
+    out.append_copy(std.bytes.of_str("RIFF"))
+    out.push_u32_le((size + 36).to_u32())
+    out.append_copy(std.bytes.of_str("WAVEfmt "))
+    out.push_u32_le(16)
+    // Plain samples in one channel.
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(rate.to_u32())
+    out.push_u32_le((2 * rate).to_u32())
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.append_copy(std.bytes.of_str("data"))
+    out.push_u32_le(size.to_u32())
+    out
+}

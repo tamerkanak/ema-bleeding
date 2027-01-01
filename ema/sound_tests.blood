@@ -1,0 +1,71 @@
+/// The expected values come from the official package (ema-lightning 1.3.0, `audio.py`).
+namespace ema
+
+/// A rough signal: every frequency is in it.
+fn rough() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0u64..300 {
+        let x = i.to_f64() * i.to_f64() * 0.37
+        out.push((x - 2.0 * std.f64.floor(x / 2.0) - 1.0).to_f32())
+    }
+    out
+}
+
+test "lower rates match the official package" {
+    for (rate, count, want) in [
+        (24000u64, 150u64, [-0.664371192f32, -0.231474116f32, -0.312830865f32, 0.812857330f32, 0.081194580f32]),
+        (16000u64, 100u64, [-0.418953717f32, -0.002617288f32, -0.310718626f32, 0.198455289f32, 0.403931707f32]),
+        (8000u64, 50u64, [-0.097390920f32, -0.394962639f32, -0.404988766f32, -0.037422031f32, 0.319243193f32]),
+    ] {
+        let r = Resampler.new(rate)?
+        let out = r.push(rough())
+        out.append_copy(r.finish())
+        assert out.len() == count
+        let at = [0u64, 7, 24, count - 2, count - 1]
+        for i in 0..5 { assert std.f32.abs(out[at[i]] - want[i]) < 0.000001 }
+    }
+}
+
+test "where the parts are cut does not change a lower rate" {
+    let whole = Resampler.new(16000)?
+    let want = whole.push(rough())
+    want.append_copy(whole.finish())
+    for size in [1u64, 7, 128, 299] {
+        let r = Resampler.new(16000)?
+        let got: Vec<f32> = []
+        let x = rough()
+        let from: u64 = 0
+        while from < x.len() {
+            let to = std.num.min(from + size, x.len())
+            got.append_copy(r.push(x.slice(from, to)))
+            from = to
+        }
+        got.append_copy(r.finish())
+        assert got == want
+    }
+}
+
+test "no sound stays no sound at every rate" {
+    for rate in [48000u64, 24000, 16000, 8000] {
+        let r = Resampler.new(rate)?
+        assert r.push([]).len() == 0 && r.finish().len() == 0
+    }
+}
+
+test "a WAV file matches the official package byte for byte" {
+    let samples: Vec<f32> = [0.0, 0.5, -0.5, 1.5, -2.0, 4.57777641714e-05, 7.62962736189e-05, -4.57777641714e-05, 0.123456701636, -0.999899983406]
+    let file = wav_header(samples.len(), 24000)
+    file.append_copy(pcm16(samples))
+    let want: Vec<u8> = [
+        82, 73, 70, 70, 56, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32, 16, 0, 0, 0, 1, 0,
+        1, 0, 192, 93, 0, 0, 128, 187, 0, 0, 2, 0, 16, 0, 100, 97, 116, 97, 20, 0, 0, 0,
+        0, 0, 0, 64, 0, 192, 255, 127, 1, 128, 2, 0, 2, 0, 254, 255, 205, 15, 4, 128,
+    ]
+    assert file == want
+}
+
+test "a WAV header of a file without end says the most it can" {
+    let header = wav_header(1 << 40, 48000)
+    assert header.len() == 44
+    assert header[40] == 218 && header[41] == 255 && header[42] == 255 && header[43] == 255
+}
