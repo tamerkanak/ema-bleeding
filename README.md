@@ -10,6 +10,8 @@ program that speaks: no Python, no PyTorch, no GPU.
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Weights](https://img.shields.io/badge/weights-Hugging%20Face-yellow)](https://huggingface.co/tamerkanak/ema-bleeding)
 
+![Time to make 75 seconds of Turkish speech on four threads of a laptop: ema-bleeding, written in Blood, 2.7 s; ema-lightning on PyTorch, 10.7 s](docs/demo.gif)
+
 [EMA Lightning](https://huggingface.co/canberkkkkkk/ema-lightning), by Canberk Aslan, is a small model (8.6 million
 parameters) that reads Turkish aloud at 48 kHz. This project is an independent port of everything it needs: the front
 end that reads numbers, dates and abbreviations out, the acoustic model, the decoder, and the matrix kernels under

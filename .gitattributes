@@ -1,5 +1,6 @@
 * text=auto eol=lf
 *.wav binary
+*.gif binary
 *.safetensors binary
 
 # GitHub does not know Blood yet. Rust's colours suit it best, but it is not Rust. So neither these files nor the

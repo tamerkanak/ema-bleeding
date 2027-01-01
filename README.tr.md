@@ -5,6 +5,8 @@ tek bir küçük program: Python, PyTorch ve ekran kartı gerekmez.
 
 [English](README.md) · **Türkçe**
 
+![75 saniyelik Türkçe konuşmayı bir dizüstünde dört iş parçacığıyla üretme süresi: Blood ile yazılan ema-bleeding 2,7 sn, PyTorch ile çalışan ema-lightning 10,7 sn](docs/demo.gif)
+
 [EMA Lightning](https://huggingface.co/canberkkkkkk/ema-lightning), Canberk Aslan'ın geliştirdiği küçük bir modeldir (8,6
 milyon parametre) ve Türkçe metinleri 48 kHz'de seslendirir. Bu proje, modelin çalışması için gereken her şeyin bağımsız bir
 uyarlamasıdır: sayıları, tarihleri ve kısaltmaları okunuşa çeviren bölüm, akustik model, sesi üreten çözücü ve bunların
