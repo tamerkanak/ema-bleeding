@@ -9,12 +9,13 @@ full of dates, prices, phone numbers and the like.
 
 Both engines round, each in its own way, and PyTorch rounds differently on another number of threads. So each is
 compared with the exact sound: what the official model computes in double precision. All sound is compared as 16-bit
-samples at 48 kHz, seed 0.
+samples at 48 kHz, seed 0. All sentences take about half an hour; `--step 20` takes every twentieth.
 """
 import argparse
 import json
 import random
 import subprocess
+import sys
 
 from original import Exact, official  # first, because it sets up torch
 
@@ -151,7 +152,8 @@ def compare_sound(program, ema, decoder, sentences):
     engine = Exact(ema, decoder)
     names = ("ema-bleeding", "ema-lightning on four threads", "ema-lightning on one thread", "the exact sound itself, rounded to 16 bits")
     gaps, direct, closer, seconds = [Gap() for _ in names], Gap(), 0, 0
-    for text in sentences:
+    for i, text in enumerate(sentences):
+        print(f"\rsentence {i + 1} of {len(sentences)}", end="", file=sys.stderr)
         signal = exact(voices[4], engine, text)
         made = subprocess.run([program, "--raw", "--quiet", text], stdout=subprocess.PIPE, check=True).stdout
         ours, *theirs = np.frombuffer(made, "<i2").astype(np.int32), *(voices[n].say(text, seed=0).audio for n in (4, 1))
@@ -160,6 +162,7 @@ def compare_sound(program, ema, decoder, sentences):
         direct.add(ours, sixteen(theirs[0]), theirs[0].astype(np.float64))
         closer += gaps[0].decibels[-1] > gaps[1].decibels[-1]
         seconds += len(signal) / 48000
+    print(file=sys.stderr)
     print(f"Sound: {len(sentences)} sentences, {seconds:.0f} s, against the official model in double precision")
     for name, gap in zip(names, gaps, strict=True):
         print(f"  {name}: {gap}")
