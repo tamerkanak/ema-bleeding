@@ -23,7 +23,8 @@ them. It runs the same weights and makes the same sound, with much less work:
 | Memory at its peak | 433 MB | **62 MB** |
 | Time to start | 4.6 s | **0.08 s** |
 
-[How this was measured](docs/benchmarks.md), with one thread too, and how to measure your own computer.
+On a new server processor, where PyTorch has faster instructions to use, the lead is 2.7 to 3.5 times, and the memory a
+twelfth. [How this was measured](docs/benchmarks.md), and how to measure your own computer.
 
 Listen to it: [a delivery notice](docs/samples/kargo.wav), [a story](docs/samples/liman.wav),
 [a question](docs/samples/soru.wav).
@@ -32,7 +33,7 @@ Listen to it: [a delivery notice](docs/samples/kargo.wav), [a story](docs/sample
 
 Download the archive for your computer. It holds the program and the weights, about 33 MB in all.
 
-| Windows 10 or 11, x64 | Linux, x64 | macOS 15 or newer, Apple silicon |
+| Windows 10 or 11, x64 | Linux, x64, any distribution | macOS 15 or newer, Apple silicon |
 |---|---|---|
 | [ema-bleeding-windows-x64.zip](https://github.com/tamerkanak/ema-bleeding/releases/latest/download/ema-bleeding-windows-x64.zip) | [ema-bleeding-linux-x64.tar.gz](https://github.com/tamerkanak/ema-bleeding/releases/latest/download/ema-bleeding-linux-x64.tar.gz) | [ema-bleeding-macos-arm64.tar.gz](https://github.com/tamerkanak/ema-bleeding/releases/latest/download/ema-bleeding-macos-arm64.tar.gz) |
 
@@ -119,9 +120,11 @@ blood build ema_bleeding.main -o ema-bleeding
 blood test
 ```
 
-To make the weight file from the original checkpoints yourself, and to run the tests that compare every stage with the
-original, see [CONTRIBUTING.md](CONTRIBUTING.md). [How it works](docs/how-it-works.md) explains where the speed comes
-from.
+The Linux program in the archive brings its own C library, so that it runs on every distribution. One that you build
+yourself is 6 to 8% faster.
+
+To make the weight file from the original checkpoints, and to run the tests that compare every stage with the original, see
+[CONTRIBUTING.md](CONTRIBUTING.md). [How it works](docs/how-it-works.md) explains where the speed comes from.
 
 ## Credits and license
 

@@ -18,8 +18,8 @@ altındaki matris çekirdekleri. Aynı ağırlıkları çalıştırır, aynı se
 | En yüksek bellek kullanımı | 433 MB | **62 MB** |
 | Açılış süresi | 4,6 sn | **0,08 sn** |
 
-[Nasıl ölçüldüğü](docs/benchmarks.md) (İngilizce), tek iş parçacığıyla sonuçlar ve kendi bilgisayarınızda ölçme yolu ayrı bir
-sayfada.
+PyTorch'un daha hızlı komutlar kullanabildiği yeni bir sunucu işlemcisinde fark 2,7–3,5 kat, bellek kullanımı on ikide bir.
+[Nasıl ölçüldüğü](docs/benchmarks.md) ve kendi bilgisayarınızda nasıl ölçeceğiniz ayrı bir sayfada (İngilizce).
 
 Dinleyin: [kargo bildirimi](docs/samples/kargo.wav), [öykü](docs/samples/liman.wav), [soru](docs/samples/soru.wav).
 
@@ -27,7 +27,7 @@ Dinleyin: [kargo bildirimi](docs/samples/kargo.wav), [öykü](docs/samples/liman
 
 Bilgisayarınıza uygun arşivi indirin. İçinde program ve ağırlıklar var, toplam 33 MB kadar.
 
-| Windows 10 veya 11, x64 | Linux, x64 | macOS 15 ve üstü, Apple silicon |
+| Windows 10 veya 11, x64 | Linux, x64, her dağıtım | macOS 15 ve üstü, Apple silicon |
 |---|---|---|
 | [ema-bleeding-windows-x64.zip](https://github.com/tamerkanak/ema-bleeding/releases/latest/download/ema-bleeding-windows-x64.zip) | [ema-bleeding-linux-x64.tar.gz](https://github.com/tamerkanak/ema-bleeding/releases/latest/download/ema-bleeding-linux-x64.tar.gz) | [ema-bleeding-macos-arm64.tar.gz](https://github.com/tamerkanak/ema-bleeding/releases/latest/download/ema-bleeding-macos-arm64.tar.gz) |
 
@@ -116,6 +116,9 @@ git clone https://github.com/tamerkanak/ema-bleeding && cd ema-bleeding
 blood build ema_bleeding.main -o ema-bleeding
 blood test
 ```
+
+Arşivdeki Linux programı kendi C kitaplığını içinde taşır, bu yüzden her dağıtımda çalışır. Kendi derlediğiniz program %6–8
+daha hızlıdır.
 
 Ağırlık dosyasını özgün dosyalardan kendiniz üretmek ve her aşamayı özgün paketle karşılaştıran testleri çalıştırmak için
 [CONTRIBUTING.md](CONTRIBUTING.md), hızın nereden geldiği için [How it works](docs/how-it-works.md) sayfasına bakın (ikisi de

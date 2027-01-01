@@ -5,6 +5,9 @@ PyTorch 2.11.0. Measured with version 0.1.0 in January 2027. Everything on this 
 
 ## Speed and memory
 
+A laptop from 2017, with an Intel Core i7-7700HQ of four cores and 32 GB of memory, on Windows 10. It was in normal use, with
+a browser open:
+
 | | ema-lightning | ema-bleeding | ratio (95% interval) |
 | --- | --- | --- | --- |
 | Speed, 1 thread | 4.0× real time | 18.2× real time | 4.5 (4.3–4.7) |
@@ -17,8 +20,23 @@ PyTorch 2.11.0. Measured with version 0.1.0 in January 2027. Everything on this 
 | Peak memory, 4 threads | 433 MB | 62 MB | 7.0 |
 | Time to start | 4.57 s | 0.08 s | 60 |
 
-This is a laptop from 2017: an Intel Core i7-7700HQ with four cores and 32 GB of memory, on Windows 10. It was in normal
-use, with a browser open.
+A GitHub runner, with two cores of an AMD EPYC 9V45 and 16 GB of memory, on Ubuntu 24.04
+([log](https://github.com/tamerkanak/ema-bleeding/actions/runs/53146102055)):
+
+| | ema-lightning | ema-bleeding | ratio (95% interval) |
+| --- | --- | --- | --- |
+| Speed, 1 thread | 13.2× real time | 35.4× real time | 2.7 (2.5–2.9) |
+| First sound, 1 thread | 91 ms | 47 ms | 2.1 (1.9–2.3) |
+| Processor time per second of speech, 1 thread | 77 ms | 28 ms | 2.7 (2.5–2.9) |
+| Peak memory, 1 thread | 678 MB | 45 MB | 15.0 |
+| Speed, 2 threads | 18.1× real time | 63.4× real time | 3.5 (3.3–3.7) |
+| First sound, 2 threads | 66 ms | 28 ms | 2.5 (2.3–2.8) |
+| Processor time per second of speech, 2 threads | 112 ms | 31 ms | 3.6 (3.4–3.8) |
+| Peak memory, 2 threads | 633 MB | 51 MB | 12.5 |
+| Time to start | 0.96 s | 0.03 s | 32 |
+
+The lead is smaller there, because PyTorch makes use of the newer processor's AVX-512 instructions. This engine uses AVX2 on
+every x64 processor.
 
 - **The texts** are every twentieth sentence of
   [Freya-TR-Eval](https://huggingface.co/datasets/freyavoice/freya-tr-eval) (CC BY 4.0): 25 sentences, 75 seconds of
@@ -38,9 +56,9 @@ use, with a browser open.
 
 Two things to know when you compare numbers. These sentences are short, three seconds on average, and each one comes after
 a pause, as in a conversation. During a pause Windows puts cores to sleep, and the first sentence after it starts on
-fewer of them. A long text runs faster: 13 seconds of speech at once come at 20× real time on one thread and 52× on
-four. And the original can do something that this engine cannot: speak many texts in one batch, above all on a GPU. That was
-not measured here.
+fewer of them. A long text runs faster: on the laptop, 13 seconds of speech at once come at 20× real time on one thread and
+52× on four. And the original can do something that this engine cannot: speak many texts in one batch, above all on a GPU.
+That was not measured here.
 
 ## Sound
 
@@ -90,4 +108,4 @@ python tools/compare.py ./ema-bleeding original/ema.pt original/decoder.pt
 ```
 
 [CONTRIBUTING.md](../CONTRIBUTING.md) says how to get the files in `original`. The
-[Benchmark workflow](../.github/workflows/benchmark.yml) runs the first comparison on a GitHub runner.
+[Benchmark workflow](../.github/workflows/benchmark.yml) runs the first comparison on a GitHub runner, in a fork too.
