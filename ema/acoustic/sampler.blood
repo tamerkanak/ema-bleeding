@@ -15,6 +15,8 @@ priv const HIDDEN_ROW: u64 = 608
 priv const HEAD_ROW: u64 = 32
 /// Frames a strip holds at most: its hidden layer then still fits a 256 KB cache.
 priv const STRIP: u64 = 48
+/// Frames that ask their questions at a time.
+priv const ASK: u64 = 24
 
 struct Block { qkv: Packed, proj: Packed, gate: Packed, value: Packed, down: Packed }
 
@@ -145,20 +147,18 @@ pub fn Sampler.run(m: Sampler, cond: [f32], noise: [f32], threads: u64) -> Vec<f
     out
 }
 
-/// Cuts `t` frames into strips, enough for every thread to have one.
-priv fn cut(t: u64, threads: u64) -> Vec<Strip> {
-    let size = std.num.clamp((t / std.num.max(threads, 1) + 6) / 6 * 6, 6, STRIP)
+/// Cuts `t` frames into strips of about the same size, as many for every thread.
+priv fn cut(t: u64, threads: u64) -> Vec<Strip> requires t > 0 && threads > 0 {
+    let n = std.num.min((t + threads * STRIP - 1) / (threads * STRIP) * threads, (t + 5) / 6)
     let strips: Vec<Strip> = []
-    let from: u64 = 0
-    while from < t {
-        // A last strip of a few frames joins the one before it.
-        let rows = if t - from < size + 6 { t - from } else { size }
+    for i in 0..n {
+        let (from, to) = (t * i / n, t * (i + 1) / n)
+        let rows = to - from
         strips.push(Strip {
             from, rows,
             latent: Vec.filled(rows * LATENT, 0.0), x: Vec.filled(rows * D, 0.0), norm: Vec.filled(rows * D, 0.0),
             wide: Vec.filled(rows * QKV, 0.0), other: Vec.filled(rows * HIDDEN_ROW, 0.0),
         })
-        from += rows
     }
     strips
 }
@@ -233,7 +233,7 @@ priv fn Head.new(t: u64) -> Head {
     let wide = padded(t)
     Head {
         query: Vec.filled(t * ATTN_DIM, 0.0), key: Vec.filled(wide * ATTN_DIM, 0.0), value: Vec.filled(t * HEAD_ROW, 0.0),
-        score: Vec.filled(6 * wide, 0.0), out: Vec.filled(t * HEAD_ROW, 0.0),
+        score: Vec.filled(ASK * wide, 0.0), out: Vec.filled(t * HEAD_ROW, 0.0),
     }
 }
 
@@ -260,7 +260,7 @@ priv fn Head.attend(mut e: Head, h: u64, strips: [Strip], turns: Rope) {
     let scale = 1.0 / std.f32.sqrt(ATTN_DIM.to_f32())
     let from: u64 = 0
     while from < t {
-        let rows = std.num.min(t - from, 6)
+        let rows = std.num.min(t - from, ASK)
         matmul(e.key, zeros.view_of()[0..wide], ATTN_DIM, e.query.view_of()[from * ATTN_DIM..], ATTN_DIM, rows, mut e.score, wide)
         for r in 0..rows { softmax(mut e.score.items.slice_mut(r * wide, (r + 1) * wide), t, scale) }
         matmul(

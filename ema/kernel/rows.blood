@@ -88,21 +88,43 @@ fn axpy(k: f32, x: [f32], mut y: [f32]) requires x.len() % 8 == 0 && y.len() == 
 
 /// Turns the first `n` values of `x` into weights that sum to one, `e^(scale * x)` over their sum. The
 /// padding after them becomes zero.
-fn softmax(mut x: [f32], n: u64, scale: f32) requires x.len() % 8 == 0 && n <= x.len() && n > 0 {
-    let g = std.simd.f32x8.splat(scale)
-    let best = std.simd.f32x8.splat(-1.0e30)
-    for i in n..x.len() { x[i] = -1.0e30 }
-    for i in 0..x.len() / 8 { best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(x, i * 8)) }
+fn softmax(mut x: [f32], n: u64, scale: f32) requires x.len() % 8 == 0 && n <= x.len() && n > 0 && scale > 0.0 {
+    let used = (n + 7) / 8 * 8
+    for i in n..used { x[i] = -1.0e30 }
+    let top = largest(x[0..used])
+    let sum = powers(mut x[0..used], top, scale)
+    for i in n..x.len() { x[i] = 0.0 }
+    let share = std.simd.f32x8.splat(1.0 / sum)
+    for i in 0..used / 8 { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i * 8) * share, mut x, i * 8) }
+}
+
+/// The largest value of `x`. Four registers take turns, so that none waits for the one before it.
+priv fn largest(x: [f32]) -> f32 requires x.len() % 8 == 0 {
+    let low = std.simd.f32x8.splat(-1.0e30)
+    let (a, b, c, d) = (low, low, low, low)
+    for i in 0..x.len() / 32 {
+        let some = x[i * 32..i * 32 + 32]
+        a = std.simd.f32x8.max(a, std.simd.f32x8.load_slice(some, 0))
+        b = std.simd.f32x8.max(b, std.simd.f32x8.load_slice(some, 8))
+        c = std.simd.f32x8.max(c, std.simd.f32x8.load_slice(some, 16))
+        d = std.simd.f32x8.max(d, std.simd.f32x8.load_slice(some, 24))
+    }
+    for i in x.len() / 32 * 4..x.len() / 8 { a = std.simd.f32x8.max(a, std.simd.f32x8.load_slice(x, i * 8)) }
     let top: f32 = -1.0e30
-    for v in std.simd.f32x8.to_array(best) { top = std.f32.max(top, v) }
-    let peak = std.simd.f32x8.splat(top)
+    for v in std.simd.f32x8.to_array(std.simd.f32x8.max(std.simd.f32x8.max(a, b), std.simd.f32x8.max(c, d))) { top = std.f32.max(top, v) }
+    top
+}
+
+/// Replaces every value of `x` by `e^((x - top) * scale)` and returns their sum. Powers stop at e^-75:
+/// next to the sum, which is at least one, smaller ones count for nothing, and shares of them would be
+/// denormal, which processors are slow at.
+priv fn powers(mut x: [f32], top: f32, scale: f32) -> f32 requires x.len() % 8 == 0 {
+    let (peak, g, low) = (std.simd.f32x8.splat(top), std.simd.f32x8.splat(scale), std.simd.f32x8.splat(-75.0))
     let sum = std.simd.f32x8.splat(0.0)
     for i in 0..x.len() / 8 {
-        let v = exp8((std.simd.f32x8.load_slice(x, i * 8) - peak) * g)
+        let v = exp8_within(std.simd.f32x8.max((std.simd.f32x8.load_slice(x, i * 8) - peak) * g, low))
         std.simd.f32x8.store_slice(v, mut x, i * 8)
         sum = sum + v
     }
-    let share = std.simd.f32x8.splat(1.0 / std.simd.f32x8.reduce_add(sum))
-    for i in 0..x.len() / 8 { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i * 8) * share, mut x, i * 8) }
-    for i in n..x.len() { x[i] = 0.0 }
+    std.simd.f32x8.reduce_add(sum)
 }

@@ -3,10 +3,15 @@
 namespace ema
 
 /// e^x. Results below the smallest normal float come out as about 1e-38, never as a denormal.
-@inline @overflow(wrap)
+@inline
 fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
     let lo = std.simd.f32x8.splat(-87.33654)
-    let v = std.simd.f32x8.min(std.simd.f32x8.max(x, lo), std.simd.f32x8.splat(88.02969))
+    exp8_within(std.simd.f32x8.min(std.simd.f32x8.max(x, lo), std.simd.f32x8.splat(88.02969)))
+}
+
+/// e^v for `v` from -87.3 to 88.
+@inline @overflow(wrap)
+fn exp8_within(v: simd<f32, 8>) -> simd<f32, 8> {
     let t = std.simd.f32x8.fma(v, std.simd.f32x8.splat(1.4426950408889634), std.simd.f32x8.splat(12582912.0))
     let n = t - std.simd.f32x8.splat(12582912.0)
     let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693359375), v)
