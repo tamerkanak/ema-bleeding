@@ -26,8 +26,8 @@ them. It runs the same weights and makes the same sound, with much less work:
 On a new server processor, where PyTorch has faster instructions to use, the lead is 2.7 to 3.5 times, and the memory a
 twelfth. [How this was measured](docs/benchmarks.md), and how to measure your own computer.
 
-Listen to it: [a delivery notice](docs/samples/kargo.wav), [a story](docs/samples/liman.wav),
-[a question](docs/samples/soru.wav).
+**Listen to it** [on Hugging Face](https://huggingface.co/tamerkanak/ema-bleeding#listen), or download the samples:
+[a delivery notice](docs/samples/kargo.wav), [a story](docs/samples/liman.wav), [a question](docs/samples/soru.wav).
 
 ## Try it
 

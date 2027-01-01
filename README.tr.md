@@ -21,7 +21,8 @@ altındaki matris çekirdekleri. Aynı ağırlıkları çalıştırır, aynı se
 PyTorch'un daha hızlı komutlar kullanabildiği yeni bir sunucu işlemcisinde fark 2,7–3,5 kat, bellek kullanımı on ikide bir.
 [Nasıl ölçüldüğü](docs/benchmarks.md) ve kendi bilgisayarınızda nasıl ölçeceğiniz ayrı bir sayfada (İngilizce).
 
-Dinleyin: [kargo bildirimi](docs/samples/kargo.wav), [öykü](docs/samples/liman.wav), [soru](docs/samples/soru.wav).
+**Dinleyin:** [Hugging Face sayfasında](https://huggingface.co/tamerkanak/ema-bleeding#listen) ya da örnekleri indirerek:
+[kargo bildirimi](docs/samples/kargo.wav), [öykü](docs/samples/liman.wav), [soru](docs/samples/soru.wav).
 
 ## Deneyin
 
