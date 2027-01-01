@@ -1,0 +1,45 @@
+namespace ema
+
+test "softmax matches the exact shares and leaves the padding at zero" {
+    for n in [1u64, 7, 8, 33, 100] {
+        let x = [v * 9.0 for v in test_values(104, n)]
+        // A score so low that its power would be a denormal number.
+        if n > 7 { x[3] = -4000.0 }
+        let got = x.clone()
+        softmax(mut got, n, 0.5)
+        let top: f64 = -1.0e30
+        for i in 0..n { top = std.f64.max(top, x[i].to_f64()) }
+        let sum: f64 = 0.0
+        for i in 0..n { sum = sum + std.f64.exp((x[i].to_f64() - top) * 0.5) }
+        for i in 0..n {
+            let want = std.f64.exp((x[i].to_f64() - top) * 0.5) / sum
+            assert std.f64.abs(got[i].to_f64() - want) < 0.0000003
+        }
+        for i in n..104 { assert got[i] == 0.0 }
+    }
+}
+
+test "layer normalization matches the formula in double precision" {
+    let n: u64 = 224
+    let x = [v * 3.0 + 0.7 for v in test_values(n, 1)]
+    let (gain, shift) = (test_values(n, 2), test_values(n, 3))
+    let y: Vec<f32> = Vec.filled(n, 0.0)
+    layer_norm(x, gain, shift, 0.000001, mut y)
+    let (mean, var): (f64, f64) = (0.0, 0.0)
+    for v in x { mean = mean + v.to_f64() / n.to_f64() }
+    for v in x { var = var + (v.to_f64() - mean) * (v.to_f64() - mean) / n.to_f64() }
+    for i in 0..n {
+        let want = (x[i].to_f64() - mean) / std.f64.sqrt(var + 0.000001) * gain[i].to_f64() + shift[i].to_f64()
+        assert std.f64.abs(y[i].to_f64() - want) < 0.000001
+    }
+}
+
+test "a gated unit matches the formula in double precision" {
+    let (a, b) = ([v * 12.0 for v in test_values(64, 4)], test_values(64, 5))
+    let y = a.clone()
+    swiglu(mut y, b)
+    for i in 0..64 {
+        let want = a[i].to_f64() / (1.0 + std.f64.exp(-a[i].to_f64())) * b[i].to_f64()
+        assert std.f64.abs(y[i].to_f64() - want) < 0.000002
+    }
+}
