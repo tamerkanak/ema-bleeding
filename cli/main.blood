@@ -106,8 +106,9 @@ fn speak(args: Cli, text: str) needs { std.sys.Host, std.tasks.Tasks }
     let (speed, seed, rate, threads) = (args.speed, args.seed, args.rate, args.threads)
     let start = std.perf.now_ns()
     let speech = voice.speech(text, ema.Settings { speed, seed, rate, threads, soon: args.out is .None })?
-    let part = speech.next(voice) ?? { fail Stop { why: "there is nothing to say in this text" } }
-    let first = seconds_since(start)
+    let took = seconds_since(start)
+    let part = next(mut speech, voice, mut took) ?? { fail Stop { why: "there is nothing to say in this text" } }
+    let first = took
     let samples = part.len()
     if args.out is .Some(path) {
         let file = std.sys.Fs.open(path, .Truncate)?
@@ -115,24 +116,33 @@ fn speak(args: Cli, text: str) needs { std.sys.Host, std.tasks.Tasks }
         // The header says how long the sound is, so it is written again at the end.
         std.sys.Fs.write_all(file, ema.wav_header(0, rate))?
         std.sys.Fs.write_all(file, ema.pcm16(part))?
-        while speech.next(voice) is .Some(part) {
+        while next(mut speech, voice, mut took) is .Some(part) {
             samples += part.len()
             std.sys.Fs.write_all(file, ema.pcm16(part))?
         }
         std.sys.Fs.write_at(file, 0, ema.wav_header(samples, rate))?
     } else {
         std.sys.Stdio.write_out(ema.pcm16(part))?
-        while speech.next(voice) is .Some(part) {
+        while next(mut speech, voice, mut took) is .Some(part) {
             samples += part.len()
             std.sys.Stdio.write_out(ema.pcm16(part))?
         }
     }
     if !args.quiet {
-        let (long, took) = (samples.to_f64() / rate.to_f64(), seconds_since(start))
+        let long = samples.to_f64() / rate.to_f64()
         let memory = (std.perf.peak_rss_bytes() ?? 0).to_f64() / 1048576.0
         std.sys.Stdio.eprintln("${short(long)} s of speech in ${short(took)} s, ${short(long / took)} times faster than real time")
         std.sys.Stdio.eprintln("weights loaded in ${short(loaded)} s, first part after ${short(first)} s, ${short(memory)} MB of memory")
     }
+}
+
+/// The next part of `speech`. Only the time it takes to make is added to `took`: a player that reads the
+/// samples as it plays them would make the engine look as slow as the speech.
+fn next(mut speech: ema.Speech, voice: ema.Voice, mut took: f64) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let part = speech.next(voice)
+    took += seconds_since(start)
+    part
 }
 
 fn seconds_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1000000000.0 }
