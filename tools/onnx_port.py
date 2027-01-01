@@ -1,8 +1,9 @@
-"""EMA Lightning on ONNX Runtime, without PyTorch: the conversion that most projects use, ozcancelik/ema-lightning-onnx.
+"""EMA Lightning on ONNX Runtime, without PyTorch.
 
     pip install ema-lightning==1.3.0 normalizer-tr==0.11.1 onnxruntime==1.32.0
 
-It consists of three graphs with the original weights in single precision: letters to features and durations, then with
+Of a dozen conversions this is the one that the most projects on GitHub refer to, ozcancelik/ema-lightning-onnx. It
+consists of three graphs with the original weights in single precision: letters to features and durations, then with
 noise to latents, then to sound. What happens between them is left to the caller, and here it follows the conversion's
 own `export/verify.py` and `web/tts.js`. Texts are read out by the official package's front end, which does not need
 PyTorch, so that all engines speak the same letters.

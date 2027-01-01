@@ -124,8 +124,8 @@ def sentences(step):
 
 
 def in_turn(group, i, turn):
-    """The engines in the order in which they speak sentence `i`. Each is first, and comes after each other one, as often
-    as the others."""
+    """The engines in the order in which they speak sentence `i`. Each is first, and comes right after each other one,
+    about equally often."""
     first = (i // 2 + turn) % len(group)
     group = group[::-1] if i % 2 else group
     return group[first:] + group[:first]
