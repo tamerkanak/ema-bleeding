@@ -1,0 +1,7 @@
+/// `ema-bleeding`: reads Turkish text aloud from the command line.
+Package {
+    name: "ema-bleeding"
+    src: "."
+    entry: "ema_bleeding.main"
+    deps: [Dep { name: "ema", caps: [.Fs] }]
+}

@@ -1,0 +1,141 @@
+/// `ema-bleeding` reads Turkish text aloud, into a WAV file or onto standard output.
+namespace ema_bleeding
+
+priv const WEIGHTS: str = "ema-lightning.safetensors"
+
+@derive(cli.Command)
+@cli.Command(name: "ema-bleeding", version: "0.1.0", about: "Reads Turkish text aloud.",
+    after_help: "Examples:\n  ema-bleeding -o merhaba.wav \"Merhaba, nasılsınız?\"\n  ema-bleeding -f haber.txt -o haber.wav --speed 1.2\n  ema-bleeding --raw \"Merhaba.\" | ffplay -autoexit -nodisp -f s16le -ar 48000 -ch_layout mono -\n\nThe weight file is the one that --weights or the variable EMA_WEIGHTS names, or else\nema-lightning.safetensors next to the program or in the current folder.")
+struct Cli {
+    @cli.Command(positional: true, value_name: "TEXT", help: "What to say. Without it, standard input is read")
+    text: Vec<str>,
+    @cli.Command(short: "f", last_wins: true, value_name: "FILE", help: "Read the text from a UTF-8 file")
+    file: Option<str>,
+    @cli.Command(short: "o", last_wins: true, value_name: "FILE", help: "Write a WAV file")
+    out: Option<str>,
+    @cli.Command(help: "Write bare 16-bit samples to standard output as they are made")
+    raw: bool,
+    @cli.Command(short: "s", last_wins: true, default: "1", value_name: "X", help: "The pace, from 0.25 to 4")
+    speed: f64,
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "Another seed says the text a little differently")
+    seed: u64,
+    @cli.Command(short: "r", last_wins: true, default: "48000", value_name: "HZ", help: "Samples per second: 48000, 24000, 16000 or 8000")
+    rate: u64,
+    @cli.Command(short: "t", last_wins: true, default: "0", value_name: "N", help: "Threads. 0 takes half of the processors")
+    threads: u64,
+    @cli.Command(short: "w", last_wins: true, value_name: "FILE", help: "The weight file")
+    weights: Option<str>,
+    @cli.Command(help: "Print the text as it would be read, line by line, and stop")
+    normalize: bool,
+    @cli.Command(short: "q", help: "Print nothing but errors")
+    quiet: bool,
+}
+
+/// Why the program ends early.
+struct Stop { why: str }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = cli.try_parse_env_as<Cli>("", "") catch { u => return cli.report(move u) }
+    let why = try {
+        provide { std.tasks.PoolTasks } { run(args)? }
+        return 0
+    } catch {
+        Stop { why } => why,
+        ema.BadSettings { why } => why,
+        ema.BadWeights { why } => why,
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+    }
+    std.sys.Stdio.eprintln("ema-bleeding: $why")
+    1
+}
+
+fn run(args: Cli) needs { std.sys.Host, std.tasks.Tasks }
+    fails { Stop, ema.BadSettings, ema.BadWeights, std.sys.IoError }
+{
+    if !args.normalize && !args.raw && args.out is .None {
+        fail Stop { why: "where should the sound go? Name a WAV file with -o FILE, or use --raw" }
+    }
+    if args.raw && args.out is .Some(_) { fail Stop { why: "--raw and -o do not go together" } }
+    let text = text_of(args)?
+    if args.normalize {
+        for line in text.split("\n") { std.sys.Stdio.write_out(std.bytes.of_str("${ema.spoken(line)}\n"))? }
+        return
+    }
+    speak(args, text)?
+}
+
+/// The text to say, from the command line, a file or standard input.
+fn text_of(args: Cli) -> str needs { std.sys.Host } fails { Stop, std.sys.IoError } {
+    if args.text.len() > 0 {
+        if args.file is .Some(_) { fail Stop { why: "give a text or a file, not both" } }
+        return std.text.join(args.text, " ")
+    }
+    if args.file is .Some(path) { return decoded(std.sys.Fs.read(path)?, path)? }
+    if std.sys.Stdio.is_tty(0) { fail Stop { why: "there is nothing to say. Try --help" } }
+    let bytes = std.sys.Stdio.read_all_bytes(1 << 30)?
+    decoded(bytes.view_of(), "standard input")?
+}
+
+/// The text that `bytes`, read from `name`, hold.
+fn decoded(bytes: [u8], name: str) -> str fails { Stop } {
+    let text = std.text.from_utf8_slice(bytes) catch { _ => { fail Stop { why: "$name is not UTF-8 text" } } }
+    // Some editors start a file with a mark that says it is UTF-8.
+    if text.starts_with("\u{feff}") { return text[3..].clone() }
+    text
+}
+
+/// The path of the weight file.
+fn find_weights(args: Cli) -> str needs { std.sys.Host } fails { Stop, std.sys.IoError } {
+    if args.weights is .Some(path) { return path.clone() }
+    if std.sys.Env.var("EMA_WEIGHTS") is .Some(path) { return path }
+    if (try std.sys.Process.self_path()).ok() is .Some(program) && std.path.parent_view(program) is .Some(folder) {
+        let path = std.path.join(folder, WEIGHTS)
+        if std.sys.Fs.exists(path)? { return path }
+    }
+    if std.sys.Fs.exists(WEIGHTS)? { return WEIGHTS }
+    fail Stop { why: "$WEIGHTS is missing. Put it next to the program, or name it with --weights" }
+}
+
+/// Says `text` and writes the sound part by part, so that a long text needs no more memory than a short one.
+fn speak(args: Cli, text: str) needs { std.sys.Host, std.tasks.Tasks }
+    fails { Stop, ema.BadSettings, ema.BadWeights, std.sys.IoError }
+{
+    let began = std.perf.now_ns()
+    let voice = ema.Voice.open(find_weights(args)?)?
+    let loaded = seconds_since(began)
+    let (speed, seed, rate, threads) = (args.speed, args.seed, args.rate, args.threads)
+    let start = std.perf.now_ns()
+    let speech = voice.speech(text, ema.Settings { speed, seed, rate, threads })?
+    let part = speech.next(voice) ?? { fail Stop { why: "there is nothing to say in this text" } }
+    let first = seconds_since(start)
+    let samples = part.len()
+    if args.out is .Some(path) {
+        let file = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        // The header says how long the sound is, so it is written again at the end.
+        std.sys.Fs.write_all(file, ema.wav_header(0, rate))?
+        std.sys.Fs.write_all(file, ema.pcm16(part))?
+        while speech.next(voice) is .Some(part) {
+            samples += part.len()
+            std.sys.Fs.write_all(file, ema.pcm16(part))?
+        }
+        std.sys.Fs.write_at(file, 0, ema.wav_header(samples, rate))?
+    } else {
+        std.sys.Stdio.write_out(ema.pcm16(part))?
+        while speech.next(voice) is .Some(part) {
+            samples += part.len()
+            std.sys.Stdio.write_out(ema.pcm16(part))?
+        }
+    }
+    if !args.quiet {
+        let (long, took) = (samples.to_f64() / rate.to_f64(), seconds_since(start))
+        let memory = (std.perf.peak_rss_bytes() ?? 0).to_f64() / 1048576.0
+        std.sys.Stdio.eprintln("${short(long)} s of speech in ${short(took)} s, ${short(long / took)} times faster than real time")
+        std.sys.Stdio.eprintln("weights loaded in ${short(loaded)} s, first sound after ${short(first)} s, ${short(memory)} MB of memory")
+    }
+}
+
+fn seconds_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1000000000.0 }
+
+/// `x` with two digits after the point.
+fn short(x: f64) -> str { "${std.f64.round(x * 100.0) / 100.0}" }
