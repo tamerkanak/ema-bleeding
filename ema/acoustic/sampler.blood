@@ -102,7 +102,7 @@ struct Strip {
 struct Head { query: Vec<f32>, key: Vec<f32>, value: Vec<f32>, score: Vec<f32>, out: Vec<f32> }
 
 /// The latents, `[frames][64]`, for one conditioning row per frame. `noise` holds one `[frames][64]`
-/// draw per step. The number of threads changes the result by rounding only.
+/// draw per step.
 pub fn Sampler.run(m: Sampler, cond: [f32], noise: [f32], threads: u64) -> Vec<f32> needs { std.tasks.Tasks }
     requires cond.len() % D == 0 && cond.len() > 0 && noise.len() == cond.len() / D * LATENT * m.times.len() && threads > 0
 {

@@ -22,7 +22,11 @@ struct ConvRoom { mid: Grid, out: Grid, soft: Grid, toom: ToomRoom }
 @derive(Copy) struct Cursor { lead: u64, left: u64 }
 
 /// The state of a unit between pushes.
-struct Unit { x: Grid, x_rows: u64, y: Grid, y_rows: u64, first: Cursor, second: Cursor, skip: u64 }
+struct Unit {
+    x: Grid, x_rows: u64, y: Grid, y_rows: u64, first: Cursor, second: Cursor,
+    /// The row of the input that joins the next row of output, and rows of output to drop before that one.
+    skip: u64, drop: u64,
+}
 
 fn Conv.reach(c: Conv) -> u64 {
     match c { .Wide { t } => t.reach(), .Narrow { p } => p.reach() }
@@ -33,15 +37,24 @@ priv fn Conv.grain(c: Conv) -> u64 {
     match c { .Wide { t } => t.grain(), .Narrow { .. } => 1 }
 }
 
+/// Rows `from..to` and those that complete the tiles at both ends. Tiles are counted from the start of
+/// the signal, so that a row is computed in the same way, and comes out the same to the last bit,
+/// wherever a run starts and ends.
+priv fn Conv.tiles(c: Conv, from: u64, to: u64) -> (u64, u64) {
+    let grain = c.grain()
+    (from / grain * grain, (to + grain - 1) / grain * grain)
+}
+
 /// How many of its remaining outputs a convolution can make from the first `have` rows of `x`. With
-/// all its input there it makes the rest, reading zeros past the end.
+/// all its input there it makes the rest, reading zeros past the end of the signal.
 priv fn Conv.ready(c: Conv, at: Cursor, mut x: Grid, have: u64, ended: bool) -> u64 {
     let first = at.lead + c.reach()
     let grain = c.grain()
+    let last = first + (at.left + grain - 1) / grain * grain
     if at.left == 0 {
         0
-    } else if ended || have >= first + at.left {
-        x.clear(have, first + (at.left + grain - 1) / grain * grain)
+    } else if ended || have >= last {
+        x.clear(have, last)
         at.left
     } else if have <= first {
         0
@@ -73,23 +86,27 @@ priv fn Conv.run(c: Conv, x: Grid, lead: u64, n: u64, mut y: Grid, to: u64, mut 
 
 fn Unit.new() -> Unit {
     let none = Cursor { lead: 0, left: 0 }
-    Unit { x: Grid.new(), x_rows: 0, y: Grid.new(), y_rows: 0, first: none, second: none, skip: 0 }
+    Unit { x: Grid.new(), x_rows: 0, y: Grid.new(), y_rows: 0, first: none, second: none, skip: 0, drop: 0 }
 }
 
 /// Prepares the unit to make rows `from..to` of an output `len` rows long. Returns the rows of input
 /// that takes. Rows outside the signal count as zero.
 fn Unit.reset(mut u: Unit, w: UnitWeights, lanes: u64, width: u64, len: u64, from: u64, to: u64) -> (u64, u64) {
     let (near, far) = (w.second.reach() / 2, w.first.reach() / 2)
-    let (y0, y1) = (from.saturating_sub(near), std.num.min(len, to + near))
-    let (x0, x1) = (y0.saturating_sub(far), std.num.min(len, y1 + far))
-    // What a push leaves behind is a convolution's reach and less than a whole tile.
-    u.x.shape(lanes, width, w.first.reach() + w.first.grain())
-    u.y.shape(lanes, width, w.second.reach() + w.second.grain())
-    u.second = Cursor { lead: 0, left: to - from }
-    u.first = Cursor { lead: 0, left: y1 - y0 }
-    u.y_rows = near - (from - y0)
-    u.x_rows = far - (y0 - x0)
-    u.skip = from + far - y0
+    let (b0, b1) = w.second.tiles(from, to)
+    let (y0, y1) = (b0.saturating_sub(near), std.num.min(len, b1 + near))
+    let (a0, a1) = w.first.tiles(y0, y1)
+    let (x0, x1) = (a0.saturating_sub(far), std.num.min(len, a1 + far))
+    // A push leaves behind what the convolutions reach back to and less than a whole tile of each.
+    let tiles = w.first.grain() + w.second.grain()
+    u.x.shape(lanes, width, std.num.max(w.first.reach(), near + far) + tiles)
+    u.y.shape(lanes, width, w.second.reach() + tiles)
+    u.second = Cursor { lead: y0 - a0, left: to - b0 }
+    u.first = Cursor { lead: 0, left: y1 - a0 }
+    u.y_rows = near - (b0 - y0)
+    u.x_rows = far - (a0 - x0)
+    u.skip = from + far - a0
+    u.drop = from - b0
     let (zeros_x, zeros_y) = (u.x_rows, u.y_rows)
     u.x.clear(0, zeros_x)
     u.y.clear(0, zeros_y)
@@ -110,16 +127,25 @@ fn Unit.push(mut u: Unit, w: UnitWeights, mut x: Grid, have: u64, ended: bool, m
     u.first = Cursor { lead: u.first.lead + made, left: u.first.left - made }
     let held = u.y_rows + made
     let n = w.second.ready(u.second, mut room.mid, held, u.first.left == 0)
-    if n > 0 { w.second.run(room.mid, 0, n, mut room.out, 0, mut room.soft, mut room.toom) }
+    if n == 0 {
+        u.y_rows = held
+        copy_rows(room.mid, 0, held, mut u.y, 0)
+        return 0
+    }
+    w.second.run(room.mid, u.second.lead, n, mut room.out, 0, mut room.soft, mut room.toom)
+    let drop = std.num.min(u.drop, n)
+    let rows = n - drop
     for lane in 0..x.lanes {
         let at = out.at(lane, to)
-        sum_into(room.out.rows(lane, 0, n), x.rows(lane, u.skip, n), mut out.v.items.slice_mut(at, at + n * x.width))
+        sum_into(room.out.rows(lane, drop, rows), x.rows(lane, u.skip, rows), mut out.v.items.slice_mut(at, at + rows * x.width))
     }
-    u.skip += n
-    u.second.left -= n
-    u.y_rows = if u.second.left == 0 { 0 } else { held - n }
-    copy_rows(room.mid, n, u.y_rows, mut u.y, 0)
-    n
+    u.drop -= drop
+    u.skip += rows
+    let used = u.second.lead + n
+    u.second = Cursor { lead: 0, left: u.second.left - n }
+    u.y_rows = if u.second.left == 0 { 0 } else { held - used }
+    copy_rows(room.mid, used, u.y_rows, mut u.y, 0)
+    rows
 }
 
 /// The first row of the input that the unit still needs.

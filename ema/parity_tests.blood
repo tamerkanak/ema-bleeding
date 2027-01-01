@@ -154,7 +154,7 @@ test "decoding a piece in parts gives the samples of decoding it whole" {
                 decoder.run(mut state, z, from, to, mut got.items.slice_mut(from * HOP, to * HOP))
                 from = to
             }
-            assert snr_db(got, want) > 110.0
+            assert got == want
         }
     }
 }
@@ -181,11 +181,17 @@ test "a whole speech matches the official package on any number of threads" {
                 i += 1
             }
             let alone = voice.say(notes[first].source, Settings { speed: notes[first].speed, threads: 1 })?
-            for threads in [1u64, 2, 3, 4] {
-                let got = voice.say(notes[first].source, Settings { speed: notes[first].speed, threads })?
-                let (db, same) = (snr_db(got, want), got == alone)
-                std.sys.Stdio.eprintln("text $first, $threads threads: $db dB, the samples of one thread: $same")
-                assert db > 90.0
+            let db = snr_db(alone, want)
+            std.sys.Stdio.eprintln("text $first: $db dB")
+            assert db > 90.0
+            // Neither more threads nor making the sound part by part changes a single bit.
+            for threads in [2u64, 3, 4] {
+                let settings = Settings { speed: notes[first].speed, threads }
+                assert voice.say(notes[first].source, settings)? == alone
+                let speech = voice.speech(notes[first].source, settings)?
+                let parts: Vec<f32> = []
+                while speech.next(voice) is .Some(part) { parts.append_copy(part) }
+                assert parts == alone
             }
         }
         assert i > 0

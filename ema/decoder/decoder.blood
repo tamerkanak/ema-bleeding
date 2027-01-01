@@ -1,9 +1,9 @@
 /// Latents to sound: a convolution, six stages that raise the rate from 25 to 48,000 rows per second,
 /// and one last filter.
 ///
-/// Any run of frames can be decoded by itself. Each layer then starts exactly as many rows early as
-/// the layers after it look back, so the samples are those of decoding the whole piece at once, and
-/// pieces of a sentence can be handed to different threads.
+/// Any run of frames can be decoded by itself. Each layer then starts as many rows early as the layers
+/// after it look back, so the samples are, to the last bit, those of decoding the whole piece at once,
+/// and parts of a sentence can be handed to different threads.
 namespace ema
 
 /// Samples per second.
@@ -168,7 +168,11 @@ priv fn Decoder.finish(d: Decoder, mut s: DecoderState, mut out: [f32]) -> u64 {
 
 /// `y = tanh(x)`.
 priv fn squash(x: [f32], mut y: [f32]) requires y.len() == x.len() {
-    let blocks = x.len() / 8
-    for i in 0..blocks { std.simd.f32x8.store_slice(tanh8(std.simd.f32x8.load_slice(x, i * 8)), mut y, i * 8) }
-    for i in blocks * 8..x.len() { y[i] = std.f32.tanh(x[i]) }
+    let whole = x.len() / 8 * 8
+    for i in 0..whole / 8 { std.simd.f32x8.store_slice(tanh8(std.simd.f32x8.load_slice(x, i * 8)), mut y, i * 8) }
+    // The last few samples go through the same arithmetic as all others.
+    let last: [f32; 8] = [0.0; 8]
+    for i in whole..x.len() { last[i - whole] = x[i] }
+    let end = std.simd.f32x8.to_array(tanh8(std.simd.f32x8.load_slice(last, 0)))
+    for i in whole..x.len() { y[i] = end[i - whole] }
 }

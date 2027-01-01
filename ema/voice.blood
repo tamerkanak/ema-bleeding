@@ -11,8 +11,8 @@ pub struct Voice { text: TextEncoder, duration: Duration, aligner: Aligner, samp
 @derive(Copy) pub struct Settings {
     /// The pace: 2 is twice as fast as the voice usually speaks. From 0.25 to 4.
     pub speed: f64 = 1.0,
-    /// Chooses among many ways to say the same text. The same seed on the same number of threads always
-    /// gives the same samples; another number of threads changes them by rounding only.
+    /// Chooses among many ways to say the same text. The same seed always gives the same samples, on any
+    /// number of threads.
     pub seed: u64 = 0,
     /// Samples per second: 48000, 24000, 16000 or 8000.
     pub rate: u64 = SAMPLE_RATE,
