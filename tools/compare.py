@@ -9,7 +9,8 @@ full of dates, prices, phone numbers and the like.
 
 Both engines round, each in its own way, and PyTorch rounds differently on another number of threads. So each is
 compared with the exact sound: what the official model computes in double precision. All sound is compared as 16-bit
-samples at 48 kHz, seed 0. All sentences take about half an hour; `--step 20` takes every twentieth.
+samples at 48 kHz, seed 0. All sentences take about half an hour; `--step 20` takes every twentieth. `--onnx` compares
+the model on ONNX Runtime too, started from the same noise; it needs onnxruntime, see `onnx_port.py`.
 """
 import argparse
 import json
@@ -141,7 +142,12 @@ class Gap:
                 f"{low:.1f} dB, least {least:.1f} dB")
 
 
-def compare_sound(program, ema, decoder, sentences):
+def noise(piece, shape):
+    """What the official package draws for a piece of a text with seed 0."""
+    return torch.randn(shape, generator=torch.Generator().manual_seed(piece)).numpy()
+
+
+def compare_sound(program, ema, decoder, sentences, onnx):
     voices = {}
     for threads in (4, 1):
         # The package works in a thread of its own, which keeps the number that is set when it first speaks.
@@ -150,23 +156,30 @@ def compare_sound(program, ema, decoder, sentences):
         voices[threads].say("Merhaba.", seed=0)
     torch.set_num_threads(4)
     engine = Exact(ema, decoder)
-    names = ("ema-bleeding", "ema-lightning on four threads", "ema-lightning on one thread", "the exact sound itself, rounded to 16 bits")
-    gaps, direct, closer, seconds = [Gap() for _ in names], Gap(), 0, 0
+    others = {"ema-lightning on four threads": lambda text: voices[4].say(text, seed=0).audio,
+              "ema-lightning on one thread": lambda text: voices[1].say(text, seed=0).audio}
+    if onnx:
+        from onnx_port import Port, download
+        port = Port(download(), 4)
+        others["ema-lightning-onnx"] = lambda text: port.say(text, noise)
+    gaps = {name: Gap() for name in ("ema-bleeding", *others, "the exact sound itself, rounded to 16 bits")}
+    direct, seconds = Gap(), 0
     for i, text in enumerate(sentences):
         print(f"\rsentence {i + 1} of {len(sentences)}", end="", file=sys.stderr)
         signal = exact(voices[4], engine, text)
         made = subprocess.run([program, "--raw", "--quiet", text], stdout=subprocess.PIPE, check=True).stdout
-        ours, *theirs = np.frombuffer(made, "<i2").astype(np.int32), *(voices[n].say(text, seed=0).audio for n in (4, 1))
-        for gap, got in zip(gaps, (ours, *map(sixteen, theirs), sixteen(signal)), strict=True):
+        ours, theirs = np.frombuffer(made, "<i2").astype(np.int32), [say(text) for say in others.values()]
+        for gap, got in zip(gaps.values(), (ours, *map(sixteen, theirs), sixteen(signal)), strict=True):
             gap.add(got, sixteen(signal), signal)
         direct.add(ours, sixteen(theirs[0]), theirs[0].astype(np.float64))
-        closer += gaps[0].decibels[-1] > gaps[1].decibels[-1]
         seconds += len(signal) / 48000
     print(file=sys.stderr)
     print(f"Sound: {len(sentences)} sentences, {seconds:.0f} s, against the official model in double precision")
-    for name, gap in zip(names, gaps, strict=True):
+    for name, gap in gaps.items():
         print(f"  {name}: {gap}")
-    print(f"  ema-bleeding is the closer one in {closer} sentences")
+    for name in others:
+        closer = sum(a > b for a, b in zip(gaps["ema-bleeding"].decibels, gaps[name].decibels, strict=True))
+        print(f"  ema-bleeding is closer than {name} in {closer} sentences")
     print(f"ema-bleeding against ema-lightning on four threads: {direct}")
 
 
@@ -178,6 +191,7 @@ def main():
     parser.add_argument("--made-up", type=int, default=5000, metavar="N", help="made-up sentences to read out")
     parser.add_argument("--step", type=int, default=1, help="compare the sound of every STEP-th sentence")
     parser.add_argument("--show", type=int, default=0, metavar="N", help="print the first N differences of each kind")
+    parser.add_argument("--onnx", action="store_true", help="compare the sound of the model on ONNX Runtime too")
     args = parser.parse_args()
     path = hf_hub_download("freyavoice/freya-tr-eval", "freya_tr_eval.jsonl", repo_type="dataset",
                            revision="1c30761fce1b60997bb82fdf88b86dafefad0f72")
@@ -187,7 +201,7 @@ def main():
     compare_text(args.program, front, sentences, "Freya-TR-Eval", args.show)
     if args.made_up:
         compare_text(args.program, front, made_up(args.made_up), "Made-up sentences", args.show)
-    compare_sound(args.program, args.ema, args.decoder, sentences[::args.step])
+    compare_sound(args.program, args.ema, args.decoder, sentences[::args.step], args.onnx)
 
 
 if __name__ == "__main__":
