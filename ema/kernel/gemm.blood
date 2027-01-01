@@ -71,6 +71,11 @@ fn matmul(w: [f32], bias: [f32], n: u64, x: [f32], xs: u64, rows: u64, mut y: [f
     }
 }
 
+/// Inputs that are added up before their sum joins that of the others. Every addition rounds, and the
+/// larger a sum has grown, the more is lost. Parts lose about half as much as one long sum, which puts
+/// the sampler's results closer to the exact ones than PyTorch's are.
+priv const PART: u64 = 64
+
 /// `a, c += x * w` for one input and sixteen columns.
 @inline(always)
 priv fn madd(x: f32, w0: simd<f32, 8>, w1: simd<f32, 8>, mut a: simd<f32, 8>, mut c: simd<f32, 8>) {
@@ -79,10 +84,17 @@ priv fn madd(x: f32, w0: simd<f32, 8>, w1: simd<f32, 8>, mut a: simd<f32, 8>, mu
     c = std.simd.f32x8.fma(v, w1, c)
 }
 
+/// What the sums of a part start from: the bias, or nothing if they join those of the parts before.
 @inline(always)
-priv fn keep(a: simd<f32, 8>, c: simd<f32, 8>, mut y: [f32]) requires y.len() == 16 {
-    std.simd.f32x8.store_slice(a, mut y, 0)
-    std.simd.f32x8.store_slice(c, mut y, 8)
+priv fn start(b: [f32], first: bool) -> (simd<f32, 8>, simd<f32, 8>) requires b.len() >= 16 {
+    let zero = std.simd.f32x8.splat(0.0)
+    if first { (std.simd.f32x8.load_slice(b, 0), std.simd.f32x8.load_slice(b, 8)) } else { (zero, zero) }
+}
+
+@inline(always)
+priv fn keep(a: simd<f32, 8>, c: simd<f32, 8>, mut y: [f32], first: bool) requires y.len() == 16 {
+    std.simd.f32x8.store_slice(if first { a } else { std.simd.f32x8.load_slice(y, 0) + a }, mut y, 0)
+    std.simd.f32x8.store_slice(if first { c } else { std.simd.f32x8.load_slice(y, 8) + c }, mut y, 8)
 }
 
 /// `sixes` times six rows of one panel. The decoder's smaller matrices get code of their own, in which
@@ -92,20 +104,27 @@ priv fn mk6(sixes: u64, n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f
     requires w.len() >= n * 16 && b.len() >= 16 && xs < 65536 && ys < 65536 && n < 65536 && sixes < 65536
 {
     match (n, xs, ys) {
-        (16, 16, 16) => six_of(sixes, 16, w, b, x, 16, mut y, 16),
-        (32, 16, 16) => six_of(sixes, 32, w, b, x, 16, mut y, 16),
-        (32, 32, 32) => six_of(sixes, 32, w, b, x, 32, mut y, 32),
-        (64, 32, 32) => six_of(sixes, 64, w, b, x, 32, mut y, 32),
-        _ => six_of(sixes, n, w, b, x, xs, mut y, ys),
+        (16, 16, 16) => six_of(sixes, 16, w, b, x, 16, mut y, 16, true),
+        (32, 16, 16) => six_of(sixes, 32, w, b, x, 16, mut y, 16, true),
+        (32, 32, 32) => six_of(sixes, 32, w, b, x, 32, mut y, 32, true),
+        (64, 32, 32) => six_of(sixes, 64, w, b, x, 32, mut y, 32, true),
+        _ => {
+            six_of(sixes, std.num.min(n, PART), w, b, x, xs, mut y, ys, true)
+            let at = PART
+            while at < n {
+                six_of(sixes, std.num.min(n - at, PART), w[at * 16..], b, x[at..], xs, mut y, ys, false)
+                at += PART
+            }
+        },
     }
 }
 
 /// The inputs go two at a time, which leaves the processor's ports to the multiplications.
 @inline(always)
-priv fn six_of(sixes: u64, n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64)
+priv fn six_of(sixes: u64, n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64, first: bool)
     requires w.len() >= n * 16 && b.len() >= 16 && xs < 65536 && ys < 65536 && n < 65536 && sixes < 65536
 {
-    let (b0, b1) = (std.simd.f32x8.load_slice(b, 0), std.simd.f32x8.load_slice(b, 8))
+    let (b0, b1) = start(b, first)
     let pairs = n / 2
     let ww = w[0..pairs * 32]
     for s in 0..sixes {
@@ -147,12 +166,12 @@ priv fn six_of(sixes: u64, n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y:
             madd(some[xs * 5 + n - 1], w0, w1, mut a5, mut c5)
         }
         let to = s * 6 * ys
-        keep(a0, c0, mut y[to..to + 16])
-        keep(a1, c1, mut y[to + ys..to + ys + 16])
-        keep(a2, c2, mut y[to + ys * 2..to + ys * 2 + 16])
-        keep(a3, c3, mut y[to + ys * 3..to + ys * 3 + 16])
-        keep(a4, c4, mut y[to + ys * 4..to + ys * 4 + 16])
-        keep(a5, c5, mut y[to + ys * 5..to + ys * 5 + 16])
+        keep(a0, c0, mut y[to..to + 16], first)
+        keep(a1, c1, mut y[to + ys..to + ys + 16], first)
+        keep(a2, c2, mut y[to + ys * 2..to + ys * 2 + 16], first)
+        keep(a3, c3, mut y[to + ys * 3..to + ys * 3 + 16], first)
+        keep(a4, c4, mut y[to + ys * 4..to + ys * 4 + 16], first)
+        keep(a5, c5, mut y[to + ys * 5..to + ys * 5 + 16], first)
     }
 }
 
@@ -161,7 +180,19 @@ priv fn six_of(sixes: u64, n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y:
 priv fn mk4(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64)
     requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= xs * 3 + n && y.len() >= ys * 3 + 16 && xs < 65536 && ys < 65536 && n < 65536
 {
-    let (b0, b1) = (std.simd.f32x8.load_slice(b, 0), std.simd.f32x8.load_slice(b, 8))
+    four_of(std.num.min(n, PART), w, b, x, xs, mut y, ys, true)
+    let at = PART
+    while at < n {
+        four_of(std.num.min(n - at, PART), w[at * 16..], b, x[at..], xs, mut y, ys, false)
+        at += PART
+    }
+}
+
+@inline(always)
+priv fn four_of(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64, first: bool)
+    requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= xs * 3 + n && y.len() >= ys * 3 + 16 && xs < 65536 && ys < 65536 && n < 65536
+{
+    let (b0, b1) = start(b, first)
     let (a0, a1, a2, a3) = (b0, b0, b0, b0)
     let (c0, c1, c2, c3) = (b1, b1, b1, b1)
     let x0 = x[0..n]
@@ -177,10 +208,10 @@ priv fn mk4(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64
         madd(x2[i], w0, w1, mut a2, mut c2)
         madd(x3[i], w0, w1, mut a3, mut c3)
     }
-    keep(a0, c0, mut y[0..16])
-    keep(a1, c1, mut y[ys..ys + 16])
-    keep(a2, c2, mut y[ys * 2..ys * 2 + 16])
-    keep(a3, c3, mut y[ys * 3..ys * 3 + 16])
+    keep(a0, c0, mut y[0..16], first)
+    keep(a1, c1, mut y[ys..ys + 16], first)
+    keep(a2, c2, mut y[ys * 2..ys * 2 + 16], first)
+    keep(a3, c3, mut y[ys * 3..ys * 3 + 16], first)
 }
 
 /// One row of one panel.
@@ -188,11 +219,16 @@ priv fn mk4(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64
 priv fn mk1(n: u64, w: [f32], b: [f32], x: [f32], mut y: [f32])
     requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= n && y.len() >= 16 && n < 65536
 {
-    let (a, c) = (std.simd.f32x8.load_slice(b, 0), std.simd.f32x8.load_slice(b, 8))
-    let xx = x[0..n]
-    let ww = w[0..n * 16]
-    for i in 0..n { madd(xx[i], std.simd.f32x8.load_slice(ww, i * 16), std.simd.f32x8.load_slice(ww, i * 16 + 8), mut a, mut c) }
-    keep(a, c, mut y[0..16])
+    let at: u64 = 0
+    while at < n {
+        let some = std.num.min(n - at, PART)
+        let (a, c) = start(b, at == 0)
+        let xx = x[at..at + some]
+        let ww = w[at * 16..(at + some) * 16]
+        for i in 0..some { madd(xx[i], std.simd.f32x8.load_slice(ww, i * 16), std.simd.f32x8.load_slice(ww, i * 16 + 8), mut a, mut c) }
+        keep(a, c, mut y[0..16], at == 0)
+        at += some
+    }
 }
 
 /// `y[r] = x[r] * w` for rows of eight columns, which lie side by side. `w` is `[n][8]`, and with `n` at

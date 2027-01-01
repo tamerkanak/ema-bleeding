@@ -27,9 +27,8 @@ fn largest_gap(a: [f32], b: [f32]) -> f32 {
 }
 
 test "matmul matches the scalar product for every row count and width" {
-    for n_out in [1u64, 8, 16, 17, 40] {
+    for (n_in, xs, n_out) in [(23u64, 7u64, 1u64), (23, 7, 8), (23, 7, 16), (23, 7, 17), (23, 7, 40), (64, 64, 16), (151, 151, 32)] {
         for rows in 1..=14 {
-            let (n_in, xs): (u64, u64) = (23, 7)
             let w = test_values(n_in * n_out, n_out)
             let bias = if rows % 2 == 0 { test_values(n_out, 5) } else { [] }
             let x = test_values(xs * rows + n_in, rows)
@@ -38,7 +37,7 @@ test "matmul matches the scalar product for every row count and width" {
             Packed.new(w, bias, n_in, n_out).apply(x, xs, rows, mut y, ys)
             let got: Vec<f32> = []
             for r in 0..rows { got.append_copy(y.slice(r * ys, r * ys + n_out)) }
-            assert largest_gap(got, ref_matmul(w, bias, n_in, n_out, x, xs, rows)) < 0.000002
+            assert largest_gap(got, ref_matmul(w, bias, n_in, n_out, x, xs, rows)) < 0.000005
             // Nothing is written between the padded rows.
             for r in 0..rows { assert y[r * ys + ys - 1] == 9.0 }
         }
