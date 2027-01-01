@@ -1,27 +1,31 @@
 # Benchmarks
 
 How this engine compares with the original package, [ema-lightning 1.3.0](https://github.com/canberk7/ema-lightning) on
-PyTorch 2.11.0. Measured with version 0.1.0 in January 2027. Everything on this page can be [repeated](#repeat-it).
+PyTorch 2.11.0, and with the same model on ONNX Runtime 1.32.0,
+[ema-lightning-onnx](https://huggingface.co/ozcancelik/ema-lightning-onnx). Measured with version 0.1.0 in January 2027.
+The comparison with the original can be [repeated](#repeat-it); the script for the ONNX version is not published yet.
 
 ## Speed and memory
 
 A laptop from 2017, with an Intel Core i7-7700HQ of four cores and 32 GB of memory, on Windows 10. It was in normal use, with
 a browser open:
 
-| | ema-lightning | ema-bleeding | ratio (95% interval) |
-| --- | --- | --- | --- |
-| Speed, 1 thread | 4.0× real time | 18.2× real time | 4.5 (4.3–4.7) |
-| First sound, 1 thread | 332 ms | 91 ms | 3.9 (3.5–4.3) |
-| Processor time per second of speech, 1 thread | 243 ms | 54 ms | 4.5 (4.3–4.7) |
-| Peak memory, 1 thread | 485 MB | 48 MB | 10.1 |
-| Speed, 4 threads | 7.0× real time | 27.8× real time | 4.0 (3.6–4.3) |
-| First sound, 4 threads | 247 ms | 76 ms | 3.3 (3.0–3.8) |
-| Processor time per second of speech, 4 threads | 544 ms | 118 ms | 4.6 (4.3–4.9) |
-| Peak memory, 4 threads | 433 MB | 62 MB | 7.0 |
-| Time to start | 4.57 s | 0.08 s | 60 |
+|  | ema-lightning | ema-lightning-onnx | ema-bleeding | ratio to ema-lightning (95% interval) | ratio to ema-lightning-onnx (95% interval) |
+| --- | --- | --- | --- | --- | --- |
+| Speed, 1 thread | 3.8× real time | 8.0× real time | 16.8× real time | 4.4 (4.2–4.6) | 2.1 (2.0–2.2) |
+| First sound, 1 thread | 346 ms | 187 ms | 93 ms | 3.6 (3.4–3.8) | 2.0 (1.9–2.2) |
+| Processor time per second of speech, 1 thread | 248 ms | 122 ms | 58 ms | 4.3 (4.1–4.5) | 2.1 (2.0–2.2) |
+| Peak memory, 1 thread | 478 MB | 170 MB | 48 MB | 10.0 | 3.5 |
+| Speed, 4 threads | 6.3× real time | 15.2× real time | 31.1× real time | 4.9 (4.6–5.3) | 2.0 (1.9–2.2) |
+| First sound, 4 threads | 249 ms | 133 ms | 70 ms | 3.5 (3.2–3.8) | 1.9 (1.7–2.1) |
+| Processor time per second of speech, 4 threads | 575 ms | 182 ms | 94 ms | 6.1 (5.8–6.5) | 1.9 (1.8–2.1) |
+| Peak memory, 4 threads | 431 MB | 172 MB | 62 MB | 7.0 | 2.8 |
+| Time to start | 4.54 s | 1.61 s | 0.09 s | 50 | 18 |
 
 A GitHub runner, with two cores of an AMD EPYC 9V45 and 16 GB of memory, on Ubuntu 24.04
-([log](https://github.com/tamerkanak/ema-bleeding/actions/runs/53146102055)):
+([log](https://github.com/tamerkanak/ema-bleeding/actions/runs/53146102055)). This table is from an earlier run: it is
+without ONNX Runtime, and ema-bleeding always spoke right after PyTorch. On the laptop that slowed ema-bleeding by about a
+quarter at 4 threads, and not at all at 1. What it did on this runner was not measured.
 
 | | ema-lightning | ema-bleeding | ratio (95% interval) |
 | --- | --- | --- | --- |
@@ -35,18 +39,22 @@ A GitHub runner, with two cores of an AMD EPYC 9V45 and 16 GB of memory, on Ubun
 | Peak memory, 2 threads | 633 MB | 51 MB | 12.5 |
 | Time to start | 0.96 s | 0.03 s | 32 |
 
-The lead is smaller there, because PyTorch makes use of the newer processor's AVX-512 instructions. This engine uses AVX2 on
-every x64 processor.
+The lead over PyTorch is smaller there, because PyTorch makes use of the newer processor's AVX-512 instructions. This
+engine uses AVX2 on every x64 processor.
 
 - **The texts** are every twentieth sentence of
   [Freya-TR-Eval](https://huggingface.co/datasets/freyavoice/freya-tr-eval) (CC BY 4.0): 25 sentences, 75 seconds of
   speech, spoken with seed 0 at 48 kHz, in three rounds.
-- **The engines** run in a process of their own for each number of threads. They take turns sentence by sentence, so a
-  computer that gets slower as it warms up does so for all of them.
+- **The engines** each run in a process of their own for each number of threads. They take turns sentence by sentence,
+  so a computer that gets slower as it warms up does so for all of them. On the laptop their order changed, so that each
+  was first, and came right after each other one, about equally often.
+- **The ONNX version** is the conversion [ozcancelik/ema-lightning-onnx](https://huggingface.co/ozcancelik/ema-lightning-onnx),
+  run with the same front end and the same cutting into parts as the original. It has the same weights in single
+  precision. Its idle threads sleep, because that suits it better. Its noise is its own, because only the time counts here.
 - **Speed** is the length of the speech divided by the time from the written text to the last sample. Reading numbers and
   abbreviations out is part of that time.
-- **First sound** is the time until a stream hands over its first part, which is one second long in both engines. The
-  table has the median.
+- **First sound** is the time until a stream hands over its first part, which is one second long in all three engines.
+  The table has the median.
 - **Processor time** adds up all threads. PyTorch's threads keep a core busy while they wait for each other, so that is
   in it.
 - **Peak memory** is the most that the process had in use since it started.
@@ -62,9 +70,9 @@ That was not measured here.
 
 ## Sound
 
-Both engines compute in single precision and round every sum, each in its own order. So both are compared with the exact
-sound: what the original model computes in double precision. These are all 495 sentences of Freya-TR-Eval, 1,509 seconds,
-as 16-bit samples. A step is the smallest difference that 16 bits can hold.
+ema-bleeding and the original both compute in single precision and round every sum, each in its own order. So both are
+compared with the exact sound: what the original model computes in double precision. These are all 495 sentences of
+Freya-TR-Eval, 1,509 seconds, as 16-bit samples. A step is the smallest difference that 16 bits can hold.
 
 | | Equal samples | One step off | Further off | Largest error | Signal to noise: median | Worst 1% | Least |
 |---|---|---|---|---|---|---|---|

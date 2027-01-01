@@ -5,22 +5,25 @@ tek bir küçük program: Python, PyTorch ve ekran kartı gerekmez.
 
 [English](README.md) · **Türkçe**
 
-![75 saniyelik Türkçe konuşmayı bir dizüstünde dört iş parçacığıyla üretme süresi: Blood ile yazılan ema-bleeding 2,7 sn, PyTorch ile çalışan ema-lightning 10,7 sn](docs/demo.gif)
+![75 saniyelik Türkçe konuşmayı bir dizüstünde dört iş parçacığıyla üretme süresi: Blood ile yazılan ema-bleeding 2,4 sn, aynı model ONNX Runtime ile 5,0 sn, PyTorch ile çalışan ema-lightning 11,9 sn](docs/demo.gif)
 
 [EMA Lightning](https://huggingface.co/canberkkkkkk/ema-lightning), Canberk Aslan'ın geliştirdiği küçük bir modeldir (8,6
 milyon parametre) ve Türkçe metinleri 48 kHz'de seslendirir. Bu proje, modelin çalışması için gereken her şeyin bağımsız bir
 uyarlamasıdır: sayıları, tarihleri ve kısaltmaları okunuşa çeviren bölüm, akustik model, sesi üreten çözücü ve bunların
 altındaki matris çekirdekleri. Aynı ağırlıkları çalıştırır, aynı sesi çok daha az işle üretir:
 
-| 2017 model bir dizüstünde, cümle cümle, 4 iş parçacığı | ema-lightning 1.3.0, PyTorch | ema-bleeding |
-|---|---|---|
-| Hız | gerçek zamanın 7,0 katı | **gerçek zamanın 27,8 katı** |
-| Akışta ilk sesin gelmesi | 247 ms | **76 ms** |
-| Bir saniyelik konuşma için işlemci süresi | 544 ms | **118 ms** |
-| En yüksek bellek kullanımı | 433 MB | **62 MB** |
-| Açılış süresi | 4,6 sn | **0,08 sn** |
+| 2017 model bir dizüstünde, cümle cümle, 4 iş parçacığı | ema-lightning 1.3.0, PyTorch | [ema-lightning-onnx](https://huggingface.co/ozcancelik/ema-lightning-onnx), ONNX Runtime | ema-bleeding |
+|---|---|---|---|
+| Hız | gerçek zamanın 6,3 katı | gerçek zamanın 15,2 katı | **gerçek zamanın 31,1 katı** |
+| Akışta ilk sesin gelmesi | 249 ms | 133 ms | **70 ms** |
+| Bir saniyelik konuşma için işlemci süresi | 575 ms | 182 ms | **94 ms** |
+| En yüksek bellek kullanımı | 431 MB | 172 MB | **62 MB** |
+| Açılış süresi | 4,5 sn | 1,6 sn | **0,09 sn** |
 
-PyTorch'un daha hızlı komutlar kullanabildiği yeni bir sunucu işlemcisinde fark 2,7–3,5 kat, bellek kullanımı on ikide bir.
+Yani PyTorch'tan yaklaşık 5 kat, ONNX Runtime'dan 2 kat hızlı ve ikisinden de az bellek kullanıyor.
+
+PyTorch'un daha hızlı komutlar kullanabildiği yeni bir sunucu işlemcisinde PyTorch'a karşı fark 2,7–3,5 kat, bellek
+kullanımı on ikide bir. ONNX Runtime orada ölçülmedi.
 [Nasıl ölçüldüğü](docs/benchmarks.md) ve kendi bilgisayarınızda nasıl ölçeceğiniz ayrı bir sayfada (İngilizce).
 
 **Dinleyin:** [Hugging Face sayfasında](https://huggingface.co/tamerkanak/ema-bleeding#listen) ya da örnekleri indirerek:

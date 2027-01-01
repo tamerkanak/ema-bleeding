@@ -10,23 +10,26 @@ program that speaks: no Python, no PyTorch, no GPU.
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Weights](https://img.shields.io/badge/weights-Hugging%20Face-yellow)](https://huggingface.co/tamerkanak/ema-bleeding)
 
-![Time to make 75 seconds of Turkish speech on four threads of a laptop: ema-bleeding, written in Blood, 2.7 s; ema-lightning on PyTorch, 10.7 s](docs/demo.gif)
+![Time to make 75 seconds of Turkish speech on four threads of a laptop: ema-bleeding, written in Blood, 2.4 s; the same model on ONNX Runtime, 5.0 s; ema-lightning on PyTorch, 11.9 s](docs/demo.gif)
 
 [EMA Lightning](https://huggingface.co/canberkkkkkk/ema-lightning), by Canberk Aslan, is a small model (8.6 million
 parameters) that reads Turkish aloud at 48 kHz. This project is an independent port of everything it needs: the front
 end that reads numbers, dates and abbreviations out, the acoustic model, the decoder, and the matrix kernels under
 them. It runs the same weights and makes the same sound, with much less work:
 
-| A sentence at a time on a 2017 laptop, 4 threads | ema-lightning 1.3.0, PyTorch | ema-bleeding |
-|---|---|---|
-| Speed | 7.0× real time | **27.8× real time** |
-| First sound of a stream | 247 ms | **76 ms** |
-| Processor time for a second of speech | 544 ms | **118 ms** |
-| Memory at its peak | 433 MB | **62 MB** |
-| Time to start | 4.6 s | **0.08 s** |
+| A sentence at a time on a 2017 laptop, 4 threads | ema-lightning 1.3.0, PyTorch | [ema-lightning-onnx](https://huggingface.co/ozcancelik/ema-lightning-onnx), ONNX Runtime | ema-bleeding |
+|---|---|---|---|
+| Speed | 6.3× real time | 15.2× real time | **31.1× real time** |
+| First sound of a stream | 249 ms | 133 ms | **70 ms** |
+| Processor time for a second of speech | 575 ms | 182 ms | **94 ms** |
+| Memory at its peak | 431 MB | 172 MB | **62 MB** |
+| Time to start | 4.5 s | 1.6 s | **0.09 s** |
 
-On a new server processor, where PyTorch has faster instructions to use, the lead is 2.7 to 3.5 times, and the memory a
-twelfth. [How this was measured](docs/benchmarks.md), and how to measure your own computer.
+That is about 5 times as fast as PyTorch and twice as fast as ONNX Runtime, in less memory than either.
+
+On a new server processor, where PyTorch has faster instructions to use, the lead over PyTorch is 2.7 to 3.5 times, and
+the memory a twelfth. ONNX Runtime was not measured there. [How this was measured](docs/benchmarks.md), and how to
+measure your own computer.
 
 **Listen to it** [on Hugging Face](https://huggingface.co/tamerkanak/ema-bleeding#listen), or download the samples:
 [a delivery notice](docs/samples/kargo.wav), [a story](docs/samples/liman.wav), [a question](docs/samples/soru.wav).
