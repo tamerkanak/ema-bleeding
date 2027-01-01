@@ -198,3 +198,14 @@ test "a whole speech matches the official package on any number of threads" {
         assert i > 0
     }
 }
+
+test "a sentence has the same samples on every computer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let (weights, _) = parity_files()
+        let voice = Voice.open(weights)?
+        let sum = checksum(voice.say("Merhaba! Saat 14.30'da 3 paket geldi.", Settings {})?)
+        std.sys.Stdio.eprintln("checksum $sum")
+        // After a change that is meant to alter the last digits, the new number belongs here.
+        assert sum == 3697896640
+    }
+}
