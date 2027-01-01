@@ -1,7 +1,13 @@
 /// `ema-bleeding`: reads Turkish text aloud from the command line.
 Package {
     name: "ema-bleeding"
+    version: "0.1.0"
     src: "."
     entry: "ema_bleeding.main"
     deps: [Dep { name: "ema", caps: [.Fs] }]
+    windows: Windows {
+        product: "EMA Bleeding"
+        description: "Turkish text to speech"
+        copyright: "Copyright 2027 Tamer Kanak, Apache License 2.0"
+    }
 }
