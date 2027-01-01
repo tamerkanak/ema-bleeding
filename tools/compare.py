@@ -1,0 +1,164 @@
+"""Compare a built ema-bleeding with the official package: how both read a text out, and the sound they make of it.
+
+    pip install ema-lightning==1.3.0 normalizer-tr==0.11.1
+    python tools/compare.py ./ema-bleeding ema.pt decoder.pt
+
+The program must find its weights, next to it or through EMA_WEIGHTS; `ema.pt` and `decoder.pt` are the checkpoints
+they were converted from. The sentences are the 495 of Freya-TR-Eval (CC BY 4.0), and for the text also made-up ones
+full of dates, prices, phone numbers and the like. The sound is compared as 16-bit samples at 48 kHz, seed 0. PyTorch's
+own samples depend a little on the number of threads, so the official package is also compared with itself: four threads
+with one.
+"""
+import argparse
+import json
+import random
+import subprocess
+
+import numpy as np
+import torch
+from huggingface_hub import hf_hub_download
+
+from ema_lightning.api import EMA
+from ema_lightning.decoder import load_decoder
+from ema_lightning.frontend import Frontend
+from ema_lightning.model import load_acoustic
+
+WORDS = """bugün yarın dün akşam sabah hemen sonra önce çok daha en güzel büyük küçük yeni eski ev okul iş yol araba
+kitap su hava İstanbul Ankara İzmir Türkiye Ayşe Mehmet Ali'nin Ankara'da İstanbul'a geldi gitti aldı verdi oldu var
+yok ile ve ama çünkü için gibi kadar göre toplam yaklaşık fiyat ücret ödeme borç hesap müşteri sipariş teslim randevu
+saatinde tarihinde günü ayında yılında""".split()
+MONTHS = "Ocak Şubat Mart Nisan Mayıs Haziran Temmuz Ağustos Eylül Ekim Kasım Aralık".split()
+SUFFIXES = "de da te ta den dan ten tan e a ye ya i ı u ü yi yı in ın un ün nin nın si sı lik lık ler lar yle yla".split()
+CURRENCIES = "TL ₺ $ € £ USD EUR dolar euro lira".split()
+UNITS = "kg g km m cm mm L ml GB MB TB sa dk sn km/sa m/s m² m³ °C kWh kW W V Hz GHz MHz ton adet kişi gün saat mg".split()
+COUNTED = "kat sınıf sayfa gün hafta yıl yüzyıl madde bölüm sıra kez taksit ay dönem cadde sokak maç tur soru".split()
+SHORT = "Dr. Prof. Doç. Av. vb. vs. TBMM TRT TÜBİTAK SGK KDV THY NATO AB ABD PDF SMS T.C. Sn. PTT GPS USB IBAN EFT A.Ş.".split()
+FOREIGN = "Google GitHub iPhone YouTube WhatsApp Instagram Microsoft Windows Python Netflix Linux Android Wi-Fi Bluetooth".split()
+WEB = """info@example.com www.ornek.com https://ornek.com/sayfa?id=5 ornek.com.tr destek@banka.com.tr #gündem""".split()
+WRAPPED = ["{}"] * 6 + ["({})", '"{}"', "“{}”", "'{}'", "{},", "{};", "{}:", "{}…"]
+
+
+def made_up(count, seed=1):
+    """Sentences that mix plain words with what a text front end has to read out."""
+    r = random.Random(seed)
+    pick, n = r.choice, r.randint
+
+    def number():
+        return pick([f"{n(0, 99)}", f"{n(100, 99999)}", f"{n(1, 999)}.{n(0, 999):03d}", f"{n(0, 99)},{n(1, 99)}",
+                     f"{n(1, 99)}.{n(0, 999):03d}.{n(0, 999):03d}", f"{n(1, 999)}.{n(0, 999):03d},{n(0, 99):02d}"])
+
+    def date():
+        d, m, y = n(1, 28), n(1, 12), n(1990, 2030)
+        return pick([f"{d:02d}.{m:02d}.{y}", f"{d}.{m}.{y}", f"{d:02d}/{m:02d}/{y}", f"{y}-{m:02d}-{d:02d}",
+                     f"{d} {MONTHS[m - 1]} {y}", f"{d}-{n(d, 30)} {MONTHS[m - 1]}", f"{MONTHS[m - 1]} {y}"])
+
+    def clock():
+        h, m = n(0, 23), n(0, 59)
+        return pick([f"{h:02d}.{m:02d}", f"{h:02d}:{m:02d}", f"saat {h}", f"saat {h:02d}.{m:02d}", f"{h:02d}:{m:02d}:{n(0, 59):02d}",
+                     f"{h:02d}.{m:02d}-{n(0, 23):02d}.{n(0, 59):02d}"])
+
+    def money():
+        k = pick(CURRENCIES)
+        return pick([f"{number()} {k}", f"{number()}{k}", f"{n(1, 99)},{n(1, 9)} {pick(['milyon', 'milyar'])} {k}",
+                     f"{n(5, 50)}-{n(51, 99)} {k}"])
+
+    def unit():
+        return pick([f"{number()} {pick(UNITS)}", f"{number()}{pick(UNITS)}", f"{n(5, 50)}-{n(51, 99)} {pick(UNITS)}"])
+
+    def percent():
+        return pick([f"%{number()}", f"yüzde {number()}", f"%{n(1, 40)}-{n(41, 99)}", f"%{n(0, 99)},{n(1, 9)}"])
+
+    def ordinal():
+        return pick([f"{n(1, 120)}. {pick(COUNTED)}", f"{pick('I II III IV V VI VII VIII IX X XI XIX XX XXI'.split())}. {pick(COUNTED)}",
+                     f"{n(1, 30)}'{pick(['inci', 'ıncı', 'uncu', 'üncü'])} {pick(COUNTED)}"])
+
+    def phone():
+        a, b, c, d = n(500, 559), n(100, 999), n(10, 99), n(10, 99)
+        return pick([f"0{a} {b} {c} {d}", f"0({a}) {b} {c} {d}", f"+90 {a} {b} {c} {d}", f"0{a}{b}{c}{d}", f"0212 {b} {c} {d}",
+                     f"444 {n(0, 9)} {b}"])
+
+    def code():
+        return pick([f"{pick('ABCDEFKTMZ')}{n(1, 99)}", f"COVID-{n(1, 40)}", f"{n(2, 6)}G", f"v{n(1, 9)}.{n(0, 9)}", f"{n(1, 9)}/{n(2, 12)}",
+                     f"doğrulama kodu: {n(1000, 999999)}", f"{n(1, 99)} + {n(1, 99)} = {n(1, 99)}", f"{n(2, 50)} x {n(2, 50)}",
+                     f"{n(10, 81)} {pick('ABCDEFGHKLMN')}{pick('ABCDEFGHKLMN')} {n(100, 9999)}", f"{n(1, 9)}-{n(0, 9)}"])
+
+    kinds = [number, date, clock, money, unit, percent, ordinal, phone, code,
+             lambda: pick(SHORT), lambda: pick(FOREIGN), lambda: pick(WEB)]
+    out = {}
+    while len(out) < count:
+        words = []
+        for _ in range(n(1, 3)):
+            words += [pick(WORDS) for _ in range(n(0, 3))]
+            ending = "'" + pick(SUFFIXES) if r.random() < 0.3 else ""
+            words.append(pick(WRAPPED).format(pick(kinds)() + ending))
+        words += [pick(WORDS) for _ in range(n(0, 2))]
+        out[" ".join(words) + pick([".", ".", ".", "!", "?", ""])] = None
+    return list(out)
+
+
+def compare_text(program, front, sentences, name, show):
+    answer = subprocess.run([program, "--normalize"], input="\n".join(sentences).encode(), stdout=subprocess.PIPE, check=True)
+    ours = answer.stdout.decode().split("\n")[:-1]
+    different = [(t, a, b) for t, a, b in zip(sentences, map(front, sentences), ours, strict=True) if a != b]
+    same = len(sentences) - len(different)
+    print(f"{name}: {same} of {len(sentences)} ({100 * same / len(sentences):.2f}%) are read out the same way")
+    for text, a, b in different[:show]:
+        print(f"  {text}\n    ema-lightning {a}\n    ema-bleeding     {b}")
+
+
+def ratio(signal, noise):
+    return 10 * np.log10((signal.astype(np.float64) ** 2).sum() / max((noise.astype(np.float64) ** 2).sum(), 1e-30))
+
+
+def compare_sound(program, parts, sentences):
+    voices = {}
+    for threads in (4, 1):
+        # The package works in a thread of its own, which keeps the number that is set when it first speaks.
+        torch.set_num_threads(threads)
+        voices[threads] = EMA._from_parts(*parts, "cpu")
+        voices[threads].say("Merhaba.", seed=0)
+
+    def official(text, threads):
+        audio = voices[threads].say(text, seed=0).audio
+        return audio, (np.clip(audio, -1, 1) * 32767).round().astype(np.int32)
+
+    names = ("ema-bleeding", "ema-lightning on one thread", "ema-lightning, rounded to 16 bits")
+    steps, noise = np.zeros((3, 65536), np.int64), [[], [], []]
+    for text in sentences:
+        want, rounded = official(text, 4)
+        made = subprocess.run([program, "--raw", "--quiet", text], stdout=subprocess.PIPE, check=True).stdout
+        for i, got in enumerate((np.frombuffer(made, "<i2").astype(np.int32), official(text, 1)[1], rounded)):
+            if len(got) != len(rounded):
+                raise SystemExit(f"{len(got)} samples instead of {len(rounded)}: {text}")
+            steps[i] += np.bincount(np.abs(got - rounded), minlength=65536)
+            noise[i].append(ratio(want, got / 32767 - want))
+    print(f"Sound: {len(sentences)} sentences, {steps[0].sum() / 48000:.0f} s, against ema-lightning on four threads")
+    for name, step, db in zip(names, steps, noise, strict=True):
+        share = 100 * step / step.sum()
+        print(f"  {name}: {share[0]:.2f}% of the 16-bit samples are equal, {share[1]:.2f}% differ by one step, {share[2:].sum():.3f}% by"
+              f" more, at most by {np.flatnonzero(step)[-1]}; signal to noise {np.median(db):.1f} dB, least {min(db):.1f} dB")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("program", help="the built ema-bleeding")
+    parser.add_argument("ema")
+    parser.add_argument("decoder")
+    parser.add_argument("--made-up", type=int, default=5000, metavar="N", help="made-up sentences to read out")
+    parser.add_argument("--step", type=int, default=1, help="compare the sound of every STEP-th sentence")
+    parser.add_argument("--show", type=int, default=0, metavar="N", help="print the first N differences of each kind")
+    args = parser.parse_args()
+    path = hf_hub_download("freyavoice/freya-tr-eval", "freya_tr_eval.jsonl", repo_type="dataset",
+                           revision="1c30761fce1b60997bb82fdf88b86dafefad0f72")
+    with open(path, encoding="utf-8") as lines:
+        sentences = [json.loads(line)["text"] for line in lines]
+    model = load_acoustic(args.ema, "cpu")
+    front = Frontend(model.vocab)
+    compare_text(args.program, front, sentences, "Freya-TR-Eval", args.show)
+    if args.made_up:
+        compare_text(args.program, front, made_up(args.made_up), "Made-up sentences", args.show)
+    compare_sound(args.program, (model, load_decoder(args.decoder, "cpu"), front), sentences[::args.step])
+
+
+if __name__ == "__main__":
+    main()
