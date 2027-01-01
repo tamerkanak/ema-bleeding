@@ -33,34 +33,33 @@ pub fn Packed.new(w: [f32], bias: [f32], n_in: u64, n_out: u64) -> Packed
 
 /// `y[r] = x[r] * m + bias` for every row `r`. Rows of `x` start `xs` apart and may overlap, which is
 /// how a convolution over time becomes a plain product. Rows of `y` start `ys` apart and are written
-/// up to the padded width of `m`.
+/// up to the padded width of `m`, from the first to the last.
 pub fn Packed.apply(m: Packed, x: [f32], xs: u64, rows: u64, mut y: [f32], ys: u64) {
     matmul(m.w, m.bias, m.n_in, x, xs, rows, mut y, ys)
 }
 
 /// [[Packed.apply]] on bare slices: `w` is `[panel][n][16]` and `bias` holds one value per column.
 fn matmul(w: [f32], bias: [f32], n: u64, x: [f32], xs: u64, rows: u64, mut y: [f32], ys: u64)
-    requires n > 0 && n < 65536 && xs < 65536 && ys < 65536 && bias.len() % 16 == 0 && w.len() == bias.len() * n
+    requires n > 0 && n < 65536 && xs < 65536 && ys < 65536 && rows < 65536 && bias.len() % 16 == 0 && w.len() == bias.len() * n
 {
-    let panels = bias.len() / PANEL
-    for p in 0..panels {
+    // Two or eight rows left over go in fours, with six rows less in sixes.
+    let sixes = if rows >= 8 && rows % 6 == 2 { rows / 6 - 1 } else { rows / 6 }
+    for p in 0..bias.len() / PANEL {
         let pw = w[p * n * PANEL..(p + 1) * n * PANEL]
         let pb = bias[p * PANEL..(p + 1) * PANEL]
         let at = p * PANEL
-        let r: u64 = 0
-        while rows >= r + 6 {
-            mk6(n, pw, pb, x[r * xs..], xs, mut y[r * ys + at..], ys)
-            r += 6
-        }
+        if sixes > 0 { mk6(sixes, n, pw, pb, x, xs, mut y[at..], ys) }
         // The last rows run as a full step that ends on the last row. The rows it repeats come out
         // the same, so writing them twice does no harm.
+        let r = sixes * 6
         if r < rows {
             if rows == 5 {
                 mk4(n, pw, pb, x, xs, mut y[at..], ys)
                 mk4(n, pw, pb, x[xs..], xs, mut y[ys + at..], ys)
             } else if rows - r == 5 {
-                mk6(n, pw, pb, x[(rows - 6) * xs..], xs, mut y[(rows - 6) * ys + at..], ys)
+                mk6(1, n, pw, pb, x[(rows - 6) * xs..], xs, mut y[(rows - 6) * ys + at..], ys)
             } else if rows >= 4 {
+                if rows - r == 8 { mk4(n, pw, pb, x[r * xs..], xs, mut y[r * ys + at..], ys) }
                 mk4(n, pw, pb, x[(rows - 4) * xs..], xs, mut y[(rows - 4) * ys + at..], ys)
             } else {
                 while r < rows {
@@ -72,65 +71,97 @@ fn matmul(w: [f32], bias: [f32], n: u64, x: [f32], xs: u64, rows: u64, mut y: [f
     }
 }
 
-@inline(never)
-priv fn mk6(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64)
-    requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= xs * 5 + n && y.len() >= ys * 5 + 16
-        && xs < 65536 && ys < 65536 && n < 65536
-{
-    let b0 = std.simd.f32x8.load_slice(b, 0)
-    let b1 = std.simd.f32x8.load_slice(b, 8)
-    let (a0, a1, a2, a3, a4, a5) = (b0, b0, b0, b0, b0, b0)
-    let (c0, c1, c2, c3, c4, c5) = (b1, b1, b1, b1, b1, b1)
-    let x0 = x[0..n]
-    let x1 = x[xs..xs + n]
-    let x2 = x[xs * 2..xs * 2 + n]
-    let x3 = x[xs * 3..xs * 3 + n]
-    let x4 = x[xs * 4..xs * 4 + n]
-    let x5 = x[xs * 5..xs * 5 + n]
-    let ww = w[0..n * 16]
-    for i in 0..n {
-        let w0 = std.simd.f32x8.load_slice(ww, i * 16)
-        let w1 = std.simd.f32x8.load_slice(ww, i * 16 + 8)
-        let v0 = std.simd.f32x8.splat(x0[i])
-        a0 = std.simd.f32x8.fma(v0, w0, a0)
-        c0 = std.simd.f32x8.fma(v0, w1, c0)
-        let v1 = std.simd.f32x8.splat(x1[i])
-        a1 = std.simd.f32x8.fma(v1, w0, a1)
-        c1 = std.simd.f32x8.fma(v1, w1, c1)
-        let v2 = std.simd.f32x8.splat(x2[i])
-        a2 = std.simd.f32x8.fma(v2, w0, a2)
-        c2 = std.simd.f32x8.fma(v2, w1, c2)
-        let v3 = std.simd.f32x8.splat(x3[i])
-        a3 = std.simd.f32x8.fma(v3, w0, a3)
-        c3 = std.simd.f32x8.fma(v3, w1, c3)
-        let v4 = std.simd.f32x8.splat(x4[i])
-        a4 = std.simd.f32x8.fma(v4, w0, a4)
-        c4 = std.simd.f32x8.fma(v4, w1, c4)
-        let v5 = std.simd.f32x8.splat(x5[i])
-        a5 = std.simd.f32x8.fma(v5, w0, a5)
-        c5 = std.simd.f32x8.fma(v5, w1, c5)
-    }
-    std.simd.f32x8.store_slice(a0, mut y, 0)
-    std.simd.f32x8.store_slice(c0, mut y, 8)
-    std.simd.f32x8.store_slice(a1, mut y, ys)
-    std.simd.f32x8.store_slice(c1, mut y, ys + 8)
-    std.simd.f32x8.store_slice(a2, mut y, ys * 2)
-    std.simd.f32x8.store_slice(c2, mut y, ys * 2 + 8)
-    std.simd.f32x8.store_slice(a3, mut y, ys * 3)
-    std.simd.f32x8.store_slice(c3, mut y, ys * 3 + 8)
-    std.simd.f32x8.store_slice(a4, mut y, ys * 4)
-    std.simd.f32x8.store_slice(c4, mut y, ys * 4 + 8)
-    std.simd.f32x8.store_slice(a5, mut y, ys * 5)
-    std.simd.f32x8.store_slice(c5, mut y, ys * 5 + 8)
+/// `a, c += x * w` for one input and sixteen columns.
+@inline(always)
+priv fn madd(x: f32, w0: simd<f32, 8>, w1: simd<f32, 8>, mut a: simd<f32, 8>, mut c: simd<f32, 8>) {
+    let v = std.simd.f32x8.splat(x)
+    a = std.simd.f32x8.fma(v, w0, a)
+    c = std.simd.f32x8.fma(v, w1, c)
 }
 
+@inline(always)
+priv fn keep(a: simd<f32, 8>, c: simd<f32, 8>, mut y: [f32]) requires y.len() == 16 {
+    std.simd.f32x8.store_slice(a, mut y, 0)
+    std.simd.f32x8.store_slice(c, mut y, 8)
+}
+
+/// `sixes` times six rows of one panel. The decoder's smaller matrices get code of their own, in which
+/// the compiler knows every position.
+@inline(never)
+priv fn mk6(sixes: u64, n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64)
+    requires w.len() >= n * 16 && b.len() >= 16 && xs < 65536 && ys < 65536 && n < 65536 && sixes < 65536
+{
+    match (n, xs, ys) {
+        (16, 16, 16) => six_of(sixes, 16, w, b, x, 16, mut y, 16),
+        (32, 16, 16) => six_of(sixes, 32, w, b, x, 16, mut y, 16),
+        (32, 32, 32) => six_of(sixes, 32, w, b, x, 32, mut y, 32),
+        (64, 32, 32) => six_of(sixes, 64, w, b, x, 32, mut y, 32),
+        _ => six_of(sixes, n, w, b, x, xs, mut y, ys),
+    }
+}
+
+/// The inputs go two at a time, which leaves the processor's ports to the multiplications.
+@inline(always)
+priv fn six_of(sixes: u64, n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64)
+    requires w.len() >= n * 16 && b.len() >= 16 && xs < 65536 && ys < 65536 && n < 65536 && sixes < 65536
+{
+    let (b0, b1) = (std.simd.f32x8.load_slice(b, 0), std.simd.f32x8.load_slice(b, 8))
+    let pairs = n / 2
+    let ww = w[0..pairs * 32]
+    for s in 0..sixes {
+        let (a0, a1, a2, a3, a4, a5) = (b0, b0, b0, b0, b0, b0)
+        let (c0, c1, c2, c3, c4, c5) = (b1, b1, b1, b1, b1, b1)
+        let some = x[s * 6 * xs..s * 6 * xs + 5 * xs + n]
+        let x0 = some[0..pairs * 2]
+        let x1 = some[xs..xs + pairs * 2]
+        let x2 = some[xs * 2..xs * 2 + pairs * 2]
+        let x3 = some[xs * 3..xs * 3 + pairs * 2]
+        let x4 = some[xs * 4..xs * 4 + pairs * 2]
+        let x5 = some[xs * 5..xs * 5 + pairs * 2]
+        for i in 0..pairs {
+            let w0 = std.simd.f32x8.load_slice(ww, i * 32)
+            let w1 = std.simd.f32x8.load_slice(ww, i * 32 + 8)
+            madd(x0[i * 2], w0, w1, mut a0, mut c0)
+            madd(x1[i * 2], w0, w1, mut a1, mut c1)
+            madd(x2[i * 2], w0, w1, mut a2, mut c2)
+            madd(x3[i * 2], w0, w1, mut a3, mut c3)
+            madd(x4[i * 2], w0, w1, mut a4, mut c4)
+            madd(x5[i * 2], w0, w1, mut a5, mut c5)
+            let w2 = std.simd.f32x8.load_slice(ww, i * 32 + 16)
+            let w3 = std.simd.f32x8.load_slice(ww, i * 32 + 24)
+            madd(x0[i * 2 + 1], w2, w3, mut a0, mut c0)
+            madd(x1[i * 2 + 1], w2, w3, mut a1, mut c1)
+            madd(x2[i * 2 + 1], w2, w3, mut a2, mut c2)
+            madd(x3[i * 2 + 1], w2, w3, mut a3, mut c3)
+            madd(x4[i * 2 + 1], w2, w3, mut a4, mut c4)
+            madd(x5[i * 2 + 1], w2, w3, mut a5, mut c5)
+        }
+        if n % 2 == 1 {
+            let w0 = std.simd.f32x8.load_slice(w, pairs * 32)
+            let w1 = std.simd.f32x8.load_slice(w, pairs * 32 + 8)
+            madd(some[n - 1], w0, w1, mut a0, mut c0)
+            madd(some[xs + n - 1], w0, w1, mut a1, mut c1)
+            madd(some[xs * 2 + n - 1], w0, w1, mut a2, mut c2)
+            madd(some[xs * 3 + n - 1], w0, w1, mut a3, mut c3)
+            madd(some[xs * 4 + n - 1], w0, w1, mut a4, mut c4)
+            madd(some[xs * 5 + n - 1], w0, w1, mut a5, mut c5)
+        }
+        let to = s * 6 * ys
+        keep(a0, c0, mut y[to..to + 16])
+        keep(a1, c1, mut y[to + ys..to + ys + 16])
+        keep(a2, c2, mut y[to + ys * 2..to + ys * 2 + 16])
+        keep(a3, c3, mut y[to + ys * 3..to + ys * 3 + 16])
+        keep(a4, c4, mut y[to + ys * 4..to + ys * 4 + 16])
+        keep(a5, c5, mut y[to + ys * 5..to + ys * 5 + 16])
+    }
+}
+
+/// Four rows of one panel.
 @inline(never)
 priv fn mk4(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64)
-    requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= xs * 3 + n && y.len() >= ys * 3 + 16
-        && xs < 65536 && ys < 65536 && n < 65536
+    requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= xs * 3 + n && y.len() >= ys * 3 + 16 && xs < 65536 && ys < 65536 && n < 65536
 {
-    let b0 = std.simd.f32x8.load_slice(b, 0)
-    let b1 = std.simd.f32x8.load_slice(b, 8)
+    let (b0, b1) = (std.simd.f32x8.load_slice(b, 0), std.simd.f32x8.load_slice(b, 8))
     let (a0, a1, a2, a3) = (b0, b0, b0, b0)
     let (c0, c1, c2, c3) = (b1, b1, b1, b1)
     let x0 = x[0..n]
@@ -141,42 +172,25 @@ priv fn mk4(n: u64, w: [f32], b: [f32], x: [f32], xs: u64, mut y: [f32], ys: u64
     for i in 0..n {
         let w0 = std.simd.f32x8.load_slice(ww, i * 16)
         let w1 = std.simd.f32x8.load_slice(ww, i * 16 + 8)
-        let v0 = std.simd.f32x8.splat(x0[i])
-        a0 = std.simd.f32x8.fma(v0, w0, a0)
-        c0 = std.simd.f32x8.fma(v0, w1, c0)
-        let v1 = std.simd.f32x8.splat(x1[i])
-        a1 = std.simd.f32x8.fma(v1, w0, a1)
-        c1 = std.simd.f32x8.fma(v1, w1, c1)
-        let v2 = std.simd.f32x8.splat(x2[i])
-        a2 = std.simd.f32x8.fma(v2, w0, a2)
-        c2 = std.simd.f32x8.fma(v2, w1, c2)
-        let v3 = std.simd.f32x8.splat(x3[i])
-        a3 = std.simd.f32x8.fma(v3, w0, a3)
-        c3 = std.simd.f32x8.fma(v3, w1, c3)
+        madd(x0[i], w0, w1, mut a0, mut c0)
+        madd(x1[i], w0, w1, mut a1, mut c1)
+        madd(x2[i], w0, w1, mut a2, mut c2)
+        madd(x3[i], w0, w1, mut a3, mut c3)
     }
-    std.simd.f32x8.store_slice(a0, mut y, 0)
-    std.simd.f32x8.store_slice(c0, mut y, 8)
-    std.simd.f32x8.store_slice(a1, mut y, ys)
-    std.simd.f32x8.store_slice(c1, mut y, ys + 8)
-    std.simd.f32x8.store_slice(a2, mut y, ys * 2)
-    std.simd.f32x8.store_slice(c2, mut y, ys * 2 + 8)
-    std.simd.f32x8.store_slice(a3, mut y, ys * 3)
-    std.simd.f32x8.store_slice(c3, mut y, ys * 3 + 8)
+    keep(a0, c0, mut y[0..16])
+    keep(a1, c1, mut y[ys..ys + 16])
+    keep(a2, c2, mut y[ys * 2..ys * 2 + 16])
+    keep(a3, c3, mut y[ys * 3..ys * 3 + 16])
 }
 
+/// One row of one panel.
 @inline(never)
 priv fn mk1(n: u64, w: [f32], b: [f32], x: [f32], mut y: [f32])
     requires w.len() >= n * 16 && b.len() >= 16 && x.len() >= n && y.len() >= 16 && n < 65536
 {
-    let a0 = std.simd.f32x8.load_slice(b, 0)
-    let c0 = std.simd.f32x8.load_slice(b, 8)
-    let x0 = x[0..n]
+    let (a, c) = (std.simd.f32x8.load_slice(b, 0), std.simd.f32x8.load_slice(b, 8))
+    let xx = x[0..n]
     let ww = w[0..n * 16]
-    for i in 0..n {
-        let v0 = std.simd.f32x8.splat(x0[i])
-        a0 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(ww, i * 16), a0)
-        c0 = std.simd.f32x8.fma(v0, std.simd.f32x8.load_slice(ww, i * 16 + 8), c0)
-    }
-    std.simd.f32x8.store_slice(a0, mut y, 0)
-    std.simd.f32x8.store_slice(c0, mut y, 8)
+    for i in 0..n { madd(xx[i], std.simd.f32x8.load_slice(ww, i * 16), std.simd.f32x8.load_slice(ww, i * 16 + 8), mut a, mut c) }
+    keep(a, c, mut y[0..16])
 }
