@@ -1,0 +1,35 @@
+/// Says a sentence and writes it to merhaba.wav. To try it, start a project and add the engine:
+///
+///     blood new hello && cd hello
+///     blood pkg add github:tamerkanak/ema-bleeding@v0.1.0 --path ema --caps .Fs,.Scheduler
+///
+/// Put this file in the place of main.blood, and ema-lightning.safetensors next to it. Then `blood run --release`.
+namespace hello
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let why = try {
+        // The engine's threads.
+        provide { std.tasks.PoolTasks } { speak()? }
+        return 0
+    } catch {
+        ema.BadSettings { why } => why,
+        ema.BadWeights { why } => why,
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+    }
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+fn speak() needs { std.sys.Host, std.tasks.Tasks } fails { ema.BadSettings, ema.BadWeights, std.sys.IoError } {
+    let voice = ema.Voice.open("ema-lightning.safetensors")?
+
+    // The whole text at once. The samples lie between -1 and 1.
+    let samples = voice.say("Merhaba, nasılsınız?", ema.Settings {})?
+    let file = ema.wav_header(samples.len(), 48000)
+    file.append_copy(ema.pcm16(samples))
+    std.sys.Fs.write("merhaba.wav", file)?
+
+    // Part by part, for playing the first while the next is made.
+    let speech = voice.speech("Uzun bir metin, parça parça okunur.", ema.Settings { rate: 16000 })?
+    while speech.next(voice) is .Some(part) { std.sys.Stdio.eprintln("${part.len()} samples are ready") }
+}

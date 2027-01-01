@@ -81,6 +81,8 @@ let speech = voice.speech("Uzun bir metin...", ema.Settings { rate: 16000 })?
 while speech.next(voice) is .Some(part) { play(part) }
 ```
 
+Eksiksiz bir program: [examples/hello.blood](examples/hello.blood).
+
 ## Ses aynı mı?
 
 Ağırlıklar özgün ağırlıklardır ve tam duyarlıktadır. Hiçbir şey nicemlenmedi, budanmadı, atlanmadı. Bir tohum sayısının (`seed`)

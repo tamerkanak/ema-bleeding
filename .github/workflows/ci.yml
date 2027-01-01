@@ -35,6 +35,13 @@ jobs:
           blood build ema_bleeding.main -o ema-bleeding.exe
           ./ema-bleeding.exe --normalize "Toplantı 14.30'da, bilet 1.250 TL." | tee out.txt
           test "$(tr -d '\r' < out.txt)" = "toplantı on dört otuzda, bilet bin iki yüz elli türk lirası."
+      - if: runner.os == 'Linux'
+        name: Use the engine from another project
+        run: |
+          cd "$RUNNER_TEMP" && blood new hello && cd hello
+          blood pkg add "file://$GITHUB_WORKSPACE" --rev "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" --path ema --caps .Fs,.Scheduler
+          cp "$GITHUB_WORKSPACE/examples/hello.blood" main.blood
+          blood check
 
   # Converts the original checkpoints, and compares every step and whole sentences with the original package.
   parity:

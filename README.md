@@ -83,6 +83,8 @@ let speech = voice.speech("Uzun bir metin...", ema.Settings { rate: 16000 })?
 while speech.next(voice) is .Some(part) { play(part) }
 ```
 
+[examples/hello.blood](examples/hello.blood) is a complete program.
+
 ## Is it the same sound?
 
 The weights are the original ones, in full precision. Nothing is quantized, pruned or skipped, and the noise behind a
